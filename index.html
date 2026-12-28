@@ -343,13 +343,13 @@
         <span class="modal-kicker">玩法说明</span>
         <h2 id="helpTitle">唯一的线索，就是概率。</h2>
         <p class="help-lead">
-          每次猜测只给出一个 0–100 的概率值，没有其他反馈。唯一的线索，就是数字。
+          每次猜测都会用中文语义模型比较词语与谜底，再只给出一个 0–100 的概率值。没有其他反馈，唯一的线索就是数字。
         </p>
         <div class="help-grid">
           <article>
             <span class="help-grid__num">01</span>
             <h3>每次输入一个词</h3>
-            <p>任何想到的词都可以提交，重复词不会被再次计分，也没有任何次数限制。</p>
+            <p>任何想到的词都会直接计算语义向量，不要求出现在词库中；重复词不会再次计分，也没有任何次数限制。</p>
           </article>
           <article>
             <span class="help-grid__num">02</span>

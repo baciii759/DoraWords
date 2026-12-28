@@ -16,6 +16,12 @@
   const STATS_KEY = "word-sense-stats-v3";
   const LEGACY_STATS_KEY = "word-sense-stats-v2";
   const DOMAIN_WEIGHT = 0.5;
+  const EMBEDDING_LIBRARY_URL =
+    "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5";
+  const EMBEDDING_MODEL_ID = "Xenova/bge-small-zh-v1.5";
+  const EMBEDDING_COSINE_FLOOR = 0.24;
+  const EMBEDDING_COSINE_CEILING = 0.72;
+  const EMBEDDING_CURVE = 1.12;
   const RING_CIRCUMFERENCE = 2 * Math.PI * 49;
   const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -67,6 +73,11 @@
 
   let vectorCache = new Map();
   let randomTargetPool = null;
+  let semanticExtractor = null;
+  let semanticEnginePromise = null;
+  let semanticStatus = "idle";
+  let scoringInFlight = false;
+  const embeddingCache = new Map();
   let state = loadGameState();
   let stats = loadStats();
   let suggestionItems = [];
@@ -76,6 +87,7 @@
   let previousFocus = null;
   let lastDailySeen = dateKey();
   const defaultHintHtml = dom.inputHint.innerHTML;
+  const defaultInputPlaceholder = dom.guessInput.placeholder;
 
   function escapeHtml(value) {
     return String(value)
@@ -334,7 +346,7 @@
     return false;
   }
 
-  /* Semantic scoring engine */
+  /* Random-pool candidate affinity (internal only, never shown as a clue) */
   function buildVector(entry) {
     const vector = new Map();
     entry.d.forEach((tag) => {
@@ -368,45 +380,16 @@
     return dot / Math.sqrt(firstNorm * secondNorm);
   }
 
-  function buildPseudoVector(word) {
-    const chars = Array.from(word);
-    const charSet = new Set(chars);
-    const vector = new Map();
-    LEXICON.forEach((entry) => {
-      const entryChars = Array.from(entry.w);
-      let common = 0;
-      entryChars.forEach((char) => {
-        if (charSet.has(char)) common += 1;
-      });
-      if (!common) return;
-      let weight = (common / entryChars.length) * (entryChars.length === 1 ? 0.5 : 0.95);
-      if (word.indexOf(entry.w) !== -1) weight += 0.65 * entry.w.length;
-      getVector(entry).forEach((value, tag) => {
-        vector.set(tag, (vector.get(tag) || 0) + value * weight);
-      });
-    });
-    return vector;
-  }
-
-  function calibrate(raw) {
+  function calibratePoolAffinity(raw) {
     if (raw <= 0) return 0;
     const normalized = Math.pow(clamp(raw / 0.56, 0, 1), 0.78);
     return clamp(Math.round(normalized * 100), 1, 99);
   }
 
-  function evaluateGuess(word, target) {
-    if (word.toLowerCase() === target.w.toLowerCase()) {
-      return { word, score: 100, exact: true, known: true };
-    }
+  function evaluatePoolAffinity(word, target) {
     const entry = LEXICON_MAP.get(word.toLowerCase());
-    const targetVector = getVector(target);
-    if (entry) {
-      const score = calibrate(cosineSimilarity(getVector(entry), targetVector));
-      return { word, score, exact: false, known: true };
-    }
-    const raw = cosineSimilarity(buildPseudoVector(word), targetVector);
-    const score = raw > 0 ? Math.min(86, Math.round(calibrate(raw) * 0.88)) : 0;
-    return { word, score, exact: false, known: false };
+    if (!entry) return { score: 0 };
+    return { score: calibratePoolAffinity(cosineSimilarity(getVector(entry), getVector(target))) };
   }
 
   function getRandomTargetPool() {
@@ -414,11 +397,89 @@
     randomTargetPool = LEXICON.filter((entry) => {
       if (entry.d.length < 2 || entry.t.length < 6) return false;
       const scores = LEXICON.filter((other) => other.w !== entry.w)
-        .map((other) => evaluateGuess(other.w, entry).score)
+        .map((other) => evaluatePoolAffinity(other.w, entry).score)
         .sort((first, second) => second - first);
       return scores[0] >= 55 && scores.filter((score) => score >= 48).length >= 2;
     });
     return randomTargetPool;
+  }
+
+  /* Embedding scoring engine */
+  function loadSemanticEngine() {
+    if (semanticExtractor) return Promise.resolve(semanticExtractor);
+    if (semanticEnginePromise) return semanticEnginePromise;
+    semanticStatus = "loading";
+    semanticEnginePromise = (async () => {
+      const { pipeline, env } = await import(EMBEDDING_LIBRARY_URL);
+      if (env && env.allowLocalModels !== undefined) env.allowLocalModels = false;
+      const extractor = await pipeline("feature-extraction", EMBEDDING_MODEL_ID, {
+        dtype: "q8"
+      });
+      semanticExtractor = extractor;
+      semanticStatus = "ready";
+      return extractor;
+    })();
+    return semanticEnginePromise.catch((error) => {
+      semanticStatus = "failed";
+      semanticEnginePromise = null;
+      throw error;
+    });
+  }
+
+  function preloadSemanticEngine() {
+    loadSemanticEngine().catch(() => undefined);
+  }
+
+  function getEmbedding(text) {
+    const key = text.toLowerCase();
+    if (embeddingCache.has(key)) return embeddingCache.get(key);
+    const pending = (async () => {
+      const extractor = await loadSemanticEngine();
+      const output = await extractor(text, { pooling: "cls", normalize: true });
+      const rows = output.tolist();
+      if (!rows || !rows[0] || !rows[0].length) throw new Error("语义向量输出为空");
+      return Float32Array.from(rows[0]);
+    })();
+    embeddingCache.set(key, pending);
+    pending.catch(() => {
+      if (embeddingCache.get(key) === pending) embeddingCache.delete(key);
+    });
+    return pending;
+  }
+
+  function dotProduct(first, second) {
+    let total = 0;
+    for (let index = 0; index < first.length; index += 1) {
+      total += first[index] * second[index];
+    }
+    return total;
+  }
+
+  function calibrateEmbeddingCosine(cosine) {
+    const normalized = clamp(
+      (cosine - EMBEDDING_COSINE_FLOOR) / (EMBEDDING_COSINE_CEILING - EMBEDDING_COSINE_FLOOR),
+      0,
+      1
+    );
+    if (normalized === 0) return 0;
+    return clamp(Math.round(Math.pow(normalized, EMBEDDING_CURVE) * 100), 0, 99);
+  }
+
+  async function evaluateGuess(word, target) {
+    if (word.toLowerCase() === target.w.toLowerCase()) {
+      return { word, score: 100, exact: true, known: true, cosine: 1 };
+    }
+    const targetVector = await getEmbedding(target.w);
+    const guessVector = await getEmbedding(word);
+    const cosine = dotProduct(guessVector, targetVector);
+    if (!Number.isFinite(cosine)) throw new Error("语义向量计算失败");
+    return {
+      word,
+      score: calibrateEmbeddingCosine(cosine),
+      exact: false,
+      known: LEXICON_MAP.has(word.toLowerCase()),
+      cosine
+    };
   }
 
   function scoreMeta(score) {
@@ -450,12 +511,19 @@
   }
 
   function showHintError(message) {
+    dom.inputHint.classList.remove("is-loading");
     dom.inputHint.classList.add("is-error");
     dom.inputHint.innerHTML = "<span>" + escapeHtml(message) + "</span>";
   }
 
-  function resetInputHint() {
+  function showHintLoading() {
     dom.inputHint.classList.remove("is-error");
+    dom.inputHint.classList.add("is-loading");
+    dom.inputHint.innerHTML = "<span>正在计算概率…</span>";
+  }
+
+  function resetInputHint() {
+    dom.inputHint.classList.remove("is-error", "is-loading");
     dom.inputHint.innerHTML = defaultHintHtml;
   }
 
@@ -469,19 +537,25 @@
   function updateInputState() {
     const session = currentSession();
     const ended = session.status !== "playing";
+    const busy = scoringInFlight;
     const rawValue = dom.guessInput.value;
     const normalized = normalizeWord(rawValue);
-    dom.clearInputButton.hidden = !rawValue;
-    dom.guessInput.disabled = ended;
-    dom.submitButton.disabled = ended || !normalized;
-    dom.guessInput.placeholder = ended ? "本局已结束，点击下方按钮继续" : "输入你想到的词…";
-    if (!ended && !dom.guessInput.value) resetInputHint();
+    dom.clearInputButton.hidden = !rawValue || busy;
+    dom.guessInput.disabled = ended || busy;
+    dom.submitButton.disabled = ended || busy || !normalized;
+    dom.guessInput.placeholder = ended
+      ? "本局已结束，点击下方按钮继续"
+      : busy
+        ? "正在计算概率…"
+        : defaultInputPlaceholder;
+    if (!ended && !busy && !dom.guessInput.value) resetInputHint();
   }
 
   function clearInput() {
     dom.guessInput.value = "";
     closeSuggestions();
     resetInputHint();
+    if (scoringInFlight) showHintLoading();
     updateInputState();
   }
 
@@ -562,9 +636,11 @@
   }
 
   /* Gameplay */
-  function submitGuess(rawWord) {
+  async function submitGuess(rawWord) {
+    if (scoringInFlight) return;
     const session = currentSession();
     const target = currentTarget();
+    const mode = currentMode();
     if (session.status !== "playing") {
       showToast("本局已经结束，点击下方按钮继续");
       return;
@@ -590,7 +666,28 @@
       return;
     }
 
-    const result = evaluateGuess(word, target);
+    scoringInFlight = true;
+    closeSuggestions();
+    showHintLoading();
+    updateInputState();
+    let result;
+    try {
+      result = await evaluateGuess(word, target);
+    } catch (error) {
+      scoringInFlight = false;
+      if (currentMode() === mode && currentSession() === session) {
+        updateInputState();
+        showHintError("语义计算暂时不可用，请检查网络后重试");
+        dom.guessInput.focus();
+      }
+      return;
+    }
+    scoringInFlight = false;
+    if (currentMode() !== mode || currentSession() !== session || session.status !== "playing") {
+      updateInputState();
+      return;
+    }
+
     session.guesses.push({ w: word, score: result.score });
     const justEnded = Boolean(result.exact);
     if (result.exact) {
@@ -1386,6 +1483,7 @@
 
   // 初始化
   ensurePracticeSessionIfNeeded();
+  preloadSemanticEngine();
 
   function ensurePracticeSessionIfNeeded() {
     if (currentMode() === "practice") ensurePracticeSession();
@@ -1398,6 +1496,7 @@
     getStats: () => JSON.parse(JSON.stringify(stats)),
     getTarget: () => currentTarget().w,
     getRandomPoolSize: () => getRandomTargetPool().length,
+    getScoringStatus: () => semanticStatus,
     getDateKey: () => dateKey(),
     evaluate: (guess) => evaluateGuess(normalizeWord(guess), currentTarget())
   };
