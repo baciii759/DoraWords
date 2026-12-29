@@ -1,0 +1,15 @@
+{
+  "name": "dorawords",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "model": "node server/download.mjs",
+    "start": "node server/index.mjs",
+    "test": "node --test server/*.test.mjs"
+  },
+  "engines": {"node": ">=22.13.0"},
+  "dependencies": {
+    "@huggingface/tokenizers": "0.3.0",
+    "onnxruntime-web": "1.22.0-dev.20250409-89f8206ba4"
+  }
+}

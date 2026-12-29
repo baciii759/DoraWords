@@ -463,8 +463,7 @@
     return item.target;
   });
 
-  window.WORD_SENSE_DATA = {
-    lexicon: LEXICON,
-    targets: TARGETS
-  };
+  const data = { lexicon: LEXICON, targets: TARGETS };
+  if (typeof window !== "undefined") window.WORD_SENSE_DATA = data;
+  else module.exports = data;
 })();

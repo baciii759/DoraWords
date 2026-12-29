@@ -1,0 +1,120 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { openMetrics } from "./metrics.mjs";
+
+const today = "2026-12-29";
+const now = Date.parse("2026-12-29T15:59:59.000Z");
+const midnight = now + 1000;
+
+function fixture(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE players(id INTEGER PRIMARY KEY, browser_key TEXT, name TEXT);
+    CREATE TABLE attempts(day TEXT, player INTEGER, fingerprint TEXT,
+      PRIMARY KEY(day, player, fingerprint)) WITHOUT ROWID;
+    CREATE TABLE finishes(id INTEGER PRIMARY KEY, day TEXT, player INTEGER,
+      guesses INTEGER, finished INTEGER, UNIQUE(day,player));
+    INSERT INTO players VALUES
+      (1,'key1','红茶'),(2,'key2','咖啡'),(3,'key3','甜橙'),(4,'key4','芒果'),
+      (5,'key5','小鱼'),(6,'key6','旁观者');
+  `);
+  const add = db.prepare("INSERT OR IGNORE INTO attempts VALUES(?,?,?)");
+  const win = db.prepare(`
+    INSERT INTO finishes(day,player,guesses,finished)
+    SELECT day,player,count(*),? FROM attempts WHERE day=? AND player=? GROUP BY day,player
+  `);
+  const clear = db.prepare("DELETE FROM attempts WHERE day=? AND player=?");
+  return {
+    db,
+    guesses(player, count, day = today) {
+      for (let i = 0; i < count; i++) add.run(day, player, "fingerprint" + i);
+    },
+    finish(player, time, day = today) {
+      win.run(time, day, player);
+      clear.run(day, player);
+    }
+  };
+}
+
+test("only daily submitters participate, ranked winners precede unfinished players", t => {
+  const { db, guesses, finish } = fixture(t);
+  const metrics = openMetrics(db, now - 5000);
+  assert.equal(metrics.snapshot(now).profileCount, 6);
+  assert.equal(metrics.snapshot(now).days.at(-1).players, 0);
+  guesses(1, 2);
+  guesses(1, 2); // Duplicate fingerprints.
+  guesses(2, 2);
+  guesses(3, 1);
+  guesses(4, 2);
+  guesses(5, 4);
+  finish(2, now - 2000);
+  finish(1, now - 2000); // Same time and count: break ties by finish ID.
+  finish(3, now);
+  const report = metrics.snapshot(now);
+  assert.equal(report.date, today);
+  assert.equal(report.generatedAt, new Date(now).toISOString());
+  assert.equal(report.days.length, 30);
+  assert.equal(report.days[0].date, "2026-11-30");
+  assert.deepEqual(report.days.at(-1), {
+    date: today, players: 5, finished: 3, guesses: 11, practiceGuesses: 0, practiceWins: 0
+  });
+  assert.deepEqual(report.participants, [
+    { name: "甜橙", guesses: 1, finishedAt: new Date(now).toISOString(), rank: 1 },
+    { name: "咖啡", guesses: 2, finishedAt: new Date(now - 2000).toISOString(), rank: 2 },
+    { name: "红茶", guesses: 2, finishedAt: new Date(now - 2000).toISOString(), rank: 3 },
+    { name: "小鱼", guesses: 4, finishedAt: null, rank: null },
+    { name: "芒果", guesses: 2, finishedAt: null, rank: null }
+  ]);
+  assert.doesNotMatch(JSON.stringify(report), /key[1-6]|fingerprint|旁观者/);
+});
+
+test("migration preserves totals after rollover, cleanup rollback and reopening", t => {
+  const { db, guesses, finish } = fixture(t);
+  guesses(1, 2, "2026-12-26");
+  finish(1, now - 3 * 86400000, "2026-12-26");
+  guesses(2, 4);
+  guesses(3, 2);
+  guesses(4, 3);
+  finish(4, now - 100);
+  const metrics = openMetrics(db, now);
+  const initial = metrics.snapshot(now);
+  assert.deepEqual(initial.days.at(-4), {
+    date: "2026-12-26", players: null, finished: 1, guesses: null, practiceGuesses: null, practiceWins: null
+  });
+  assert.deepEqual(initial.days.at(-1), {
+    date: today, players: 3, finished: 1, guesses: 9, practiceGuesses: 0, practiceWins: 0
+  });
+  db.exec("BEGIN; DELETE FROM attempts WHERE day<'2026-12-30'; ROLLBACK");
+  assert.deepEqual(metrics.snapshot(now), initial);
+  db.exec("DELETE FROM attempts WHERE day<'2026-12-30'");
+  const reopened = openMetrics(db, midnight);
+  const next = reopened.snapshot(midnight);
+  assert.deepEqual(next.days.at(-2), initial.days.at(-1));
+  assert.deepEqual(next.participants, []);
+  assert.deepEqual(next.days.at(-1), {
+    date: "2026-12-30", players: 0, finished: 0, guesses: 0, practiceGuesses: 0, practiceWins: 0
+  });
+  guesses(3, 1, next.date);
+  finish(3, midnight, next.date);
+  assert.equal(reopened.snapshot(midnight).days.at(-1).players, 1);
+  assert.deepEqual(reopened.snapshot(midnight).days.at(-2), initial.days.at(-1));
+});
+
+test("practice counts only requests and wins, split at Beijing midnight", t => {
+  const { db } = fixture(t);
+  const metrics = openMetrics(db, now);
+  metrics.recordPractice(now, false);
+  metrics.recordPractice(midnight - 1, true);
+  metrics.recordPractice(midnight, true);
+  const report = openMetrics(db, midnight + 1).snapshot(midnight + 1);
+  assert.equal(report.practiceSince, new Date(now).toISOString());
+  assert.equal(report.days.at(-3).practiceGuesses, null);
+  assert.equal(report.days.at(-3).practiceWins, null);
+  assert.deepEqual(report.days.slice(-2).map(d => [d.practiceGuesses, d.practiceWins]), [[2, 1], [1, 1]]);
+  assert.equal(report.days.at(-1).players, 0);
+  assert.equal(report.days.at(-1).guesses, 0);
+  assert.equal(report.profileCount, 6);
+  assert.deepEqual(report.participants, []);
+});

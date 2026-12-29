@@ -16,12 +16,7 @@
   const STATS_KEY = "word-sense-stats-v3";
   const LEGACY_STATS_KEY = "word-sense-stats-v2";
   const DOMAIN_WEIGHT = 0.5;
-  const EMBEDDING_LIBRARY_URL =
-    "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5";
-  const EMBEDDING_MODEL_ID = "Xenova/bge-small-zh-v1.5";
-  const EMBEDDING_COSINE_FLOOR = 0.24;
-  const EMBEDDING_COSINE_CEILING = 0.72;
-  const EMBEDDING_CURVE = 1.12;
+  const SCORE_TIMEOUT_MS = 10000;
   const RING_CIRCUMFERENCE = 2 * Math.PI * 49;
   const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -30,6 +25,8 @@
 
   const dom = {
     brandLink: $("#brandLink"),
+    modeSwitch: $(".mode-switch"),
+    mainContent: $("#mainContent"),
     modeTabs: $$(".mode-tab"),
     helpButton: $("#helpButton"),
     statsButton: $("#statsButton"),
@@ -47,6 +44,12 @@
     starterRow: $("#starterRow"),
     starterChips: $("#starterChips"),
     statusCard: $("#statusCard"),
+    leaderboardModal: $("#leaderboardModal"),
+    leaderboardButton: $("#leaderboardButton"),
+    latestWord: $("#latestWord"),
+    latestScore: $("#latestScore"),
+    latestLabel: $("#latestLabel"),
+    latestRing: $("#latestRing"),
     bestWord: $("#bestWord"),
     bestLabel: $("#bestLabel"),
     bestScore: $("#bestScore"),
@@ -71,13 +74,9 @@
     confetti: $("#confetti")
   };
 
-  let vectorCache = new Map();
   let randomTargetPool = null;
-  let semanticExtractor = null;
-  let semanticEnginePromise = null;
   let semanticStatus = "idle";
   let scoringInFlight = false;
-  const embeddingCache = new Map();
   let state = loadGameState();
   let stats = loadStats();
   let suggestionItems = [];
@@ -85,7 +84,9 @@
   let toastTimer = 0;
   let confettiFrame = 0;
   let previousFocus = null;
-  let lastDailySeen = dateKey();
+  let lastDailySeen = state.daily.date;
+  let dailyStanding = null;
+  let checkingDay = null;
   const defaultHintHtml = dom.inputHint.innerHTML;
   const defaultInputPlaceholder = dom.guessInput.placeholder;
 
@@ -107,7 +108,8 @@
   }
 
   function dateKey(date) {
-    const current = date || new Date();
+    if (!date) return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+    const current = date;
     return [
       current.getFullYear(),
       pad(current.getMonth() + 1),
@@ -203,12 +205,12 @@
           typeof guess.score === "number" &&
           Number.isFinite(guess.score)
       )
-      .map((guess) => ({ w: guess.w, score: clamp(Math.round(guess.score), 0, 100) }));
+      .map((guess) => ({ w: guess.w, score: clamp(Number(guess.score.toFixed(2)), 0, 100) }));
   }
 
   function cleanSession(session, expectedDate) {
     if (!session || !TARGET_MAP.has(session.target)) return null;
-    if (expectedDate && session.date !== expectedDate) return null;
+    if (expectedDate && (session.date !== expectedDate || session.target !== getDailyTarget(expectedDate).w)) return null;
     const guesses = cleanGuesses(session.guesses);
     const hasWon = guesses.some(
       (guess) => guess.w.toLowerCase() === session.target.toLowerCase()
@@ -220,7 +222,8 @@
       guesses,
       status,
       won: hasWon,
-      recorded: hasWon && Boolean(session.recorded)
+      recorded: hasWon && Boolean(session.recorded),
+      counted: Boolean(session.counted)
     };
   }
 
@@ -228,6 +231,7 @@
     return {
       target: getDailyTarget(key).w,
       date: key,
+      counted: true,
       guesses: [],
       status: "playing",
       won: false,
@@ -330,14 +334,55 @@
     return TARGET_MAP.get(currentSession().target);
   }
 
+  function dailyComplete() {
+    return Boolean(dailyStanding || state.daily.status === "won");
+  }
+
+  function acceptStanding({ date, me }) {
+    if (date !== state.daily.date) return;
+    // A late snapshot from before the win must never unlock today's puzzle.
+    if (me) dailyStanding = me;
+    if (!dailyComplete()) return;
+    const play = $("#boardPlay");
+    play.disabled = true;
+    play.textContent = "今日已通关";
+    if (currentMode() === "daily") {
+      closeSuggestions();
+      dom.guessInput.value = "";
+      renderAll();
+      const rankLabel = $("#finishRank strong");
+      if (rankLabel && dailyStanding) rankLabel.textContent = "第 " + dailyStanding.rank + " 名 →";
+    }
+  }
+
+  async function checkDaily() {
+    if (currentMode() !== "daily" || checkingDay === state.daily.date) return;
+    const date = state.daily.date;
+    checkingDay = date;
+    updateInputState();
+    try {
+      const response = await fetch("/api/daily", { redirect: "error", signal: AbortSignal.timeout(6000) });
+      if (response.ok) acceptStanding(await response.json());
+    } catch {
+      // The score endpoint also checks completion before accepting a guess.
+    } finally {
+      if (checkingDay === date) checkingDay = null;
+      updateInputState();
+    }
+  }
+
   function ensureTodaySession() {
     const today = dateKey();
     if (today === lastDailySeen) return false;
     lastDailySeen = today;
     if (state.daily.date !== today) {
+      dailyStanding = null;
       state.daily = freshDaily(today);
+      saveState();
+      if (!dom.leaderboardModal.hidden) window.DailyBoard.load();
       if (currentMode() === "daily") {
-        saveState();
+        checkDaily();
+        if (!dom.resultModal.hidden) closeModal(dom.resultModal);
         clearInput();
         renderAll();
       }
@@ -357,11 +402,6 @@
     });
     vector.set(entry.w, (vector.get(entry.w) || 0) + 1);
     return vector;
-  }
-
-  function getVector(entry) {
-    if (!vectorCache.has(entry.w)) vectorCache.set(entry.w, buildVector(entry));
-    return vectorCache.get(entry.w);
   }
 
   function cosineSimilarity(first, second) {
@@ -386,100 +426,68 @@
     return clamp(Math.round(normalized * 100), 1, 99);
   }
 
-  function evaluatePoolAffinity(word, target) {
-    const entry = LEXICON_MAP.get(word.toLowerCase());
-    if (!entry) return { score: 0 };
-    return { score: calibratePoolAffinity(cosineSimilarity(getVector(entry), getVector(target))) };
-  }
-
   function getRandomTargetPool() {
     if (randomTargetPool) return randomTargetPool;
-    randomTargetPool = LEXICON.filter((entry) => {
+    // 浏览器用标签筛选随机题，猜测的场景关联分由服务端计算。
+    const tags = LEXICON.map(buildVector);
+    randomTargetPool = LEXICON.filter((entry, index) => {
       if (entry.d.length < 2 || entry.t.length < 6) return false;
-      const scores = LEXICON.filter((other) => other.w !== entry.w)
-        .map((other) => evaluatePoolAffinity(other.w, entry).score)
-        .sort((first, second) => second - first);
-      return scores[0] >= 55 && scores.filter((score) => score >= 48).length >= 2;
+      const scores = tags.map((other, i) =>
+        i === index ? 0 : calibratePoolAffinity(cosineSimilarity(other, tags[index]))
+      );
+      return scores.some((score) => score >= 55) && scores.filter((score) => score >= 48).length >= 2;
     });
     return randomTargetPool;
   }
 
-  /* Embedding scoring engine */
-  function loadSemanticEngine() {
-    if (semanticExtractor) return Promise.resolve(semanticExtractor);
-    if (semanticEnginePromise) return semanticEnginePromise;
+  async function evaluateGuess(word, target, dailyDate) {
+    const targetId = LEXICON.indexOf(target);
+    if (targetId < 0 || !isValidWord(word)) throw new Error("猜词参数无效");
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), SCORE_TIMEOUT_MS);
     semanticStatus = "loading";
-    semanticEnginePromise = (async () => {
-      const { pipeline, env } = await import(EMBEDDING_LIBRARY_URL);
-      if (env && env.allowLocalModels !== undefined) env.allowLocalModels = false;
-      const extractor = await pipeline("feature-extraction", EMBEDDING_MODEL_ID, {
-        dtype: "q8"
+    try {
+      const response = await fetch("/api/score", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(dailyDate ? { word, targetId, mode: "daily", date: dailyDate } : { word, targetId }),
+        signal: controller.signal,
+        redirect: "error"
       });
-      semanticExtractor = extractor;
+      if (response.status === 409 && dailyDate) {
+        const conflict = await response.json();
+        if (conflict.error === "daily_completed") {
+          acceptStanding(conflict);
+          throw new Error("daily_completed");
+        }
+        throw new Error("day_changed");
+      }
+      if (!response.ok) throw new Error("语义评分请求失败");
+      const { score, exact, cosine, standing } = await response.json();
+      if (
+        !Number.isFinite(score) || score < 0 || score > 100 ||
+        exact !== (score === 100) || exact !== (word.toLowerCase() === target.w.toLowerCase()) ||
+        !Number.isFinite(cosine) || Math.abs(cosine) > 1.00001
+      ) {
+        throw new Error("语义评分结果无效");
+      }
       semanticStatus = "ready";
-      return extractor;
-    })();
-    return semanticEnginePromise.catch((error) => {
+      return { word, score, exact, standing, known: LEXICON_MAP.has(word.toLowerCase()), cosine };
+    } catch (error) {
       semanticStatus = "failed";
-      semanticEnginePromise = null;
       throw error;
-    });
-  }
-
-  function preloadSemanticEngine() {
-    loadSemanticEngine().catch(() => undefined);
-  }
-
-  function getEmbedding(text) {
-    const key = text.toLowerCase();
-    if (embeddingCache.has(key)) return embeddingCache.get(key);
-    const pending = (async () => {
-      const extractor = await loadSemanticEngine();
-      const output = await extractor(text, { pooling: "cls", normalize: true });
-      const rows = output.tolist();
-      if (!rows || !rows[0] || !rows[0].length) throw new Error("语义向量输出为空");
-      return Float32Array.from(rows[0]);
-    })();
-    embeddingCache.set(key, pending);
-    pending.catch(() => {
-      if (embeddingCache.get(key) === pending) embeddingCache.delete(key);
-    });
-    return pending;
-  }
-
-  function dotProduct(first, second) {
-    let total = 0;
-    for (let index = 0; index < first.length; index += 1) {
-      total += first[index] * second[index];
+    } finally {
+      window.clearTimeout(timer);
     }
-    return total;
   }
 
-  function calibrateEmbeddingCosine(cosine) {
-    const normalized = clamp(
-      (cosine - EMBEDDING_COSINE_FLOOR) / (EMBEDDING_COSINE_CEILING - EMBEDDING_COSINE_FLOOR),
-      0,
-      1
-    );
-    if (normalized === 0) return 0;
-    return clamp(Math.round(Math.pow(normalized, EMBEDDING_CURVE) * 100), 0, 99);
+  function probability(value) {
+    return value.toFixed(2);
   }
 
-  async function evaluateGuess(word, target) {
-    if (word.toLowerCase() === target.w.toLowerCase()) {
-      return { word, score: 100, exact: true, known: true, cosine: 1 };
-    }
-    const targetVector = await getEmbedding(target.w);
-    const guessVector = await getEmbedding(word);
-    const cosine = dotProduct(guessVector, targetVector);
-    if (!Number.isFinite(cosine)) throw new Error("语义向量计算失败");
-    return {
-      word,
-      score: calibrateEmbeddingCosine(cosine),
-      exact: false,
-      known: LEXICON_MAP.has(word.toLowerCase()),
-      cosine
-    };
+  function highestGuess(session) {
+    return session.guesses.reduce((best, guess) => !best || guess.score >= best.score ? guess : best, null);
   }
 
   function scoreMeta(score) {
@@ -494,7 +502,7 @@
   function probabilityCaption(best, session) {
     if (!best) return "等待第一个词。";
     if (session.status === "won") return "命中谜底「" + session.target + "」。";
-    return "当前最高：「" + best.w + "」· " + best.score + "%。";
+    return "当前最高：「" + best.w + "」· " + probability(best.score) + "%。";
   }
 
   /* Input helpers */
@@ -536,8 +544,10 @@
 
   function updateInputState() {
     const session = currentSession();
-    const ended = session.status !== "playing";
-    const busy = scoringInFlight;
+    const daily = currentMode() === "daily";
+    const ended = daily ? dailyComplete() : session.status !== "playing";
+    dom.guessForm.hidden = daily && ended;
+    const busy = scoringInFlight || (daily && checkingDay === state.daily.date);
     const rawValue = dom.guessInput.value;
     const normalized = normalizeWord(rawValue);
     dom.clearInputButton.hidden = !rawValue || busy;
@@ -546,7 +556,7 @@
     dom.guessInput.placeholder = ended
       ? "本局已结束，点击下方按钮继续"
       : busy
-        ? "正在计算概率…"
+        ? scoringInFlight ? "正在计算概率…" : "正在确认今日进度…"
         : defaultInputPlaceholder;
     if (!ended && !busy && !dom.guessInput.value) resetInputHint();
   }
@@ -638,9 +648,14 @@
   /* Gameplay */
   async function submitGuess(rawWord) {
     if (scoringInFlight) return;
+    if (ensureTodaySession() && currentMode() === "daily") {
+      showToast("每日一题已更新，请重新猜词");
+      return;
+    }
     const session = currentSession();
     const target = currentTarget();
     const mode = currentMode();
+    if (mode === "daily" && (dailyComplete() || checkingDay)) return;
     if (session.status !== "playing") {
       showToast("本局已经结束，点击下方按钮继续");
       return;
@@ -672,18 +687,36 @@
     updateInputState();
     let result;
     try {
-      result = await evaluateGuess(word, target);
+      // Count guesses made earlier today on the pre-leaderboard version only once.
+      if (mode === "daily" && !session.counted) {
+        for (const previous of session.guesses) {
+          if (isValidWord(previous.w) && previous.w.length <= 12) {
+            await evaluateGuess(previous.w, target, session.date);
+          }
+        }
+        session.counted = true;
+      }
+      result = await evaluateGuess(word, target, mode === "daily" ? session.date : null);
     } catch (error) {
       scoringInFlight = false;
+      updateInputState();
       if (currentMode() === mode && currentSession() === session) {
-        updateInputState();
-        showHintError("语义计算暂时不可用，请检查网络后重试");
+        if (error.message === "daily_completed") {
+          showToast("今日已通关，明天再来吧");
+          return;
+        }
+        if (error.message === "day_changed") {
+          ensureTodaySession();
+          showHintError("题目日期已变化，请刷新页面后重试");
+        } else {
+          showHintError("语义计算暂时不可用，请检查网络后重试");
+        }
         dom.guessInput.focus();
       }
       return;
     }
     scoringInFlight = false;
-    if (currentMode() !== mode || currentSession() !== session || session.status !== "playing") {
+    if ((mode === "daily" ? state.daily : state.practice) !== session || session.status !== "playing") {
       updateInputState();
       return;
     }
@@ -695,23 +728,25 @@
       session.won = true;
     }
 
-    const newWord = word;
-    dom.guessInput.value = "";
-    closeSuggestions();
-    resetInputHint();
-
-    if (justEnded) {
-      recordResult(session, currentMode());
-      if (window.matchMedia("(max-width: 760px)").matches) dom.guessInput.blur();
-    }
+    if (justEnded && mode === "daily") dailyStanding = result.standing;
+    if (justEnded) recordResult(session, mode);
     saveState();
-    renderAll({ newWord });
-    updateInputState();
-
+    if (mode === "daily" && justEnded && !dom.leaderboardModal.hidden) window.DailyBoard.load();
+    if (currentSession() !== session) {
+      updateInputState();
+      return;
+    }
+    clearInput();
+    renderAll({ newWord: word });
     if (justEnded) {
-      window.setTimeout(() => openResultModal({ celebrate: true }), prefersReducedMotion.matches ? 60 : 520);
-    } else {
-      if (!window.matchMedia("(max-width: 760px)").matches) dom.guessInput.focus();
+      if (window.matchMedia("(max-width: 760px)").matches) dom.guessInput.blur();
+      window.setTimeout(() => {
+        if (currentSession() === session && !getOpenModal()) {
+          openResultModal({ celebrate: true, standing: result.standing });
+        }
+      }, prefersReducedMotion.matches ? 60 : 520);
+    } else if (!window.matchMedia("(max-width: 760px)").matches && !getOpenModal()) {
+      dom.guessInput.focus();
     }
   }
 
@@ -725,7 +760,7 @@
     stats.guessCounts[count] = (stats.guessCounts[count] || 0) + 1;
     stats.best = stats.best === null ? count : Math.min(stats.best, count);
     if (mode === "daily") {
-      const today = dateKey();
+      const today = session.date;
       if (stats.lastDailyDate === today) {
         saveStats();
         return;
@@ -740,11 +775,13 @@
   }
 
   function switchMode(mode) {
+    ensureTodaySession();
     const nextMode = mode === "practice" ? "practice" : "daily";
     if (currentMode() === nextMode) return;
     closeAllModals();
     state.mode = nextMode;
     if (nextMode === "practice") ensurePracticeSession();
+    else checkDaily();
     saveState();
     clearInput();
     renderAll();
@@ -793,10 +830,7 @@
 
   function renderHero(session, target) {
     const mode = currentMode();
-    const best = session.guesses.reduce(
-      (current, guess) => (current === null || guess.score > current.score ? guess : current),
-      null
-    );
+    const best = highestGuess(session);
     const hasGuesses = session.guesses.length > 0;
     dom.heroCard.classList.toggle("has-guesses", hasGuesses);
 
@@ -811,6 +845,11 @@
         "随机出题 · 不设局数上限 · 每局随机抽取谜底";
     }
 
+    if (mode === "daily" && dailyComplete() && !hasGuesses) {
+      dom.heroTitle.innerHTML = "今日已<span>通关</span>。";
+      dom.heroSubtitle.textContent = "明天北京时间零点再来挑战。";
+      return;
+    }
     if (!hasGuesses) {
       dom.heroTitle.innerHTML = "藏在词海里的，<br><span>会是谁？</span>";
       dom.heroSubtitle.textContent = "输入一个词，得到它与谜底之间的概率。";
@@ -827,18 +866,27 @@
     } else {
       dom.heroTitle.innerHTML = "继续猜，<br><span>直到找到它。</span>";
       dom.heroSubtitle.textContent =
-        "当前最高概率：「" + best.w + "」· " + best.score + "%。";
+        "当前最高概率：「" + best.w + "」· " + probability(best.score) + "%。";
     }
   }
 
   function renderStarter(session) {
     const mode = currentMode();
+    if (mode === "daily" && dailyComplete()) {
+      const result = session.won
+        ? '<button class="starter-chip" type="button" data-action="show-result">查看本局结果</button>' : "";
+      dom.starterChips.innerHTML =
+        '<div class="daily-done"><strong>今日已通关</strong>' +
+        '<span>明天 00:00 再来挑战</span></div>' + result +
+        '<button class="starter-chip daily-link" type="button" data-action="open-board">查看今日榜单</button>' +
+        '<button class="starter-chip" type="button" data-action="go-practice">去随机出题</button>';
+      dom.starterRow.hidden = false;
+      return;
+    }
     if (session.status !== "playing") {
       dom.starterChips.innerHTML =
         '<button class="starter-chip" type="button" data-action="show-result">查看本局结果</button>' +
-        (mode === "daily"
-          ? '<button class="starter-chip" type="button" data-action="go-practice">去随机出题</button>'
-          : '<button class="starter-chip" type="button" data-action="new-practice">再玩一局</button>');
+        '<button class="starter-chip" type="button" data-action="new-practice">再玩一局</button>';
       dom.starterRow.hidden = false;
       return;
     }
@@ -847,37 +895,34 @@
         '<button class="starter-chip starter-chip--refresh" type="button" data-action="new-practice" aria-label="换一道随机题">换一题 ↻</button>';
       dom.starterRow.hidden = false;
     } else {
-      dom.starterChips.innerHTML = "";
-      dom.starterRow.hidden = true;
+      dom.starterChips.innerHTML =
+        '<div class="daily-race"><span>通关自动上榜 · 次数相同，先通关者在前</span>' +
+        '<button class="daily-link" type="button" data-action="open-board">每日一题最速传说 <span aria-hidden="true">↗</span></button></div>';
+      dom.starterRow.hidden = false;
     }
   }
 
+  function renderRing(ring, score) {
+    ring.style.setProperty("--score", score);
+    ring.style.setProperty("--score-color", scoreMeta(score).color);
+    const value = $(".score-ring__value", ring);
+    value.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - score / 100));
+  }
+
   function renderStatus(session) {
-    const best = session.guesses.reduce(
-      (current, guess) => (current === null || guess.score > current.score ? guess : current),
-      null
-    );
+    const best = highestGuess(session);
+    const latest = session.guesses.at(-1);
     dom.statusCard.hidden = !best;
     if (!best) return;
-    const meta = scoreMeta(best.score);
+    dom.latestWord.textContent = latest.w;
+    dom.latestLabel.textContent = "第 " + session.guesses.length + " 次猜测";
+    dom.latestScore.textContent = probability(latest.score);
+    renderRing(dom.latestRing, latest.score);
     dom.bestWord.textContent = best.w;
-    dom.bestLabel.textContent =
-      session.status === "won" ? "命中谜底" : "排名第 1 的猜测";
-    dom.bestScore.textContent = String(best.score);
-    dom.scoreRing.style.setProperty("--score", best.score);
-    dom.scoreRing.style.setProperty("--score-color", meta.color);
+    dom.bestLabel.textContent = session.status === "won" ? "命中谜底" : "排名第 1 的猜测";
+    dom.bestScore.textContent = probability(best.score);
+    renderRing(dom.scoreRing, best.score);
     dom.guessCount.textContent = String(session.guesses.length);
-
-    const ringValue = $(".score-ring__value", dom.scoreRing);
-    ringValue.style.transition = "none";
-    ringValue.style.strokeDashoffset = String(RING_CIRCUMFERENCE);
-    void ringValue.getBoundingClientRect();
-    ringValue.style.transition = "";
-    window.requestAnimationFrame(() => {
-      ringValue.style.strokeDashoffset = String(
-        RING_CIRCUMFERENCE * (1 - clamp(best.score, 0, 100) / 100)
-      );
-    });
   }
 
   function renderHistory(session, newWord) {
@@ -920,7 +965,7 @@
           "</div>" +
           "</div>" +
           '<span class="guess-row__score"><strong>' +
-          guess.score +
+          probability(guess.score) +
           "</strong><span>%</span></span>" +
           "</article>"
         );
@@ -929,13 +974,10 @@
   }
 
   function renderTemperature(session) {
-    const best = session.guesses.reduce(
-      (current, guess) => (current === null || guess.score > current.score ? guess : current),
-      null
-    );
+    const best = highestGuess(session);
     const score = best ? best.score : 0;
     const meta = scoreMeta(score);
-    dom.tempValue.textContent = best ? score + "%" : "—";
+    dom.tempValue.textContent = best ? probability(score) + "%" : "—";
     dom.tempValue.style.background = best ? meta.color : "";
     dom.tempValue.style.color = best ? "#14221b" : "";
     dom.tempMarker.style.left = (best ? clamp(score, 3, 97) : 3) + "%";
@@ -945,7 +987,8 @@
 
   function renderMiniStats(session) {
     dom.miniProgressLabel.textContent = "本局已猜";
-    dom.miniProgress.textContent = session.guesses.length + " 次";
+    const count = currentMode() === "daily" && dailyStanding ? dailyStanding.guesses : session.guesses.length;
+    dom.miniProgress.textContent = count + " 次";
     dom.miniStreak.textContent = stats.dailyStreak + " 天";
     dom.miniBest.textContent = stats.best === null ? "—" : stats.best + " 次";
   }
@@ -982,8 +1025,8 @@
     const mode = currentMode();
     const heading =
       mode === "daily"
-        ? "词感 · 每日一题 #" + pad(puzzleNumber(state.daily.date), 3)
-        : "词感 · 随机出题";
+        ? "DoraWords · 每日一题 #" + pad(puzzleNumber(state.daily.date), 3)
+        : "DoraWords · 随机出题";
     const outcome =
       "猜了 " + session.guesses.length + " 次，命中「" + session.target + "」";
     return [heading, shareTrace(session), outcome, "唯一的线索是概率。"].join("\n");
@@ -1035,10 +1078,7 @@
 
   function buildResultContent(session) {
     const mode = currentMode();
-    const best = session.guesses.reduce(
-      (current, guess) => (current === null || guess.score > current.score ? guess : current),
-      null
-    );
+    const best = highestGuess(session);
     const bestScore = best ? best.score : 0;
     const count = session.guesses.length;
     const title =
@@ -1060,7 +1100,7 @@
           '"></i>' +
           escapeHtml(guess.w) +
           " " +
-          guess.score +
+          probability(guess.score) +
           "%</span>"
         );
       })
@@ -1093,12 +1133,13 @@
       count +
       " 次</strong></div>" +
       '<div class="result-summary__item"><span>最高概率</span><strong>' +
-      bestScore +
+      probability(bestScore) +
       "%</strong></div>" +
       '<div class="result-summary__item"><span>每日连胜</span><strong>' +
       stats.dailyStreak +
       " 天</strong></div>" +
       "</div>" +
+      (mode === "daily" ? '<button type="button" id="finishRank" class="daily-finish" data-action="open-board"><span>每日一题最速传说</span><strong>查看排名 →</strong></button>' : "") +
       '<div class="result-trace">' +
       trace +
       "</div>" +
@@ -1113,6 +1154,20 @@
     const session = currentSession();
     if (session.status === "playing") return;
     dom.resultContent.innerHTML = buildResultContent(session);
+    if (currentMode() === "daily") {
+      const rankLabel = $("#finishRank strong");
+      const showRank = (entry) => {
+        if (entry && Number.isInteger(entry.rank)) rankLabel.textContent = "第 " + entry.rank + " 名 →";
+      };
+      if (settings.standing) {
+        showRank(settings.standing);
+      } else {
+        fetch("/api/leaderboard", { redirect: "error", signal: AbortSignal.timeout(8000) })
+          .then(response => response.ok ? response.json() : null)
+          .then(board => { if (board?.date === session.date) showRank(board.me); })
+          .catch(() => {});
+      }
+    }
     const modal = $(".result-modal", dom.resultModal);
     modal.classList.add("is-win");
     openModal(dom.resultModal);
@@ -1147,7 +1202,7 @@
     const emptyDistribution =
       '<div class="distribution-empty">还没有命中记录。猜中一题后，这里会显示不同猜测次数分别命中过几次。</div>';
     return (
-      '<span class="modal-kicker">你的词感档案</span>' +
+      '<span class="modal-kicker">你的 DoraWords 战绩</span>' +
       '<h2 id="statsTitle">' +
       (stats.wins ? "每一次命中，都算数。" : "还没有命中记录。") +
       "</h2>" +
@@ -1195,9 +1250,18 @@
     openModal(dom.helpModal);
   }
 
+  function openBoard() {
+    ensureTodaySession();
+    const origin = getOpenModal() ? previousFocus : document.activeElement;
+    clearConfetti();
+    openModal(dom.leaderboardModal);
+    previousFocus = origin && !origin.disabled ? origin : dom.leaderboardButton;
+    window.DailyBoard.load();
+  }
+
   /* Modal management */
   function getOpenModal() {
-    return [dom.resultModal, dom.statsModal, dom.helpModal].find((layer) => !layer.hidden) || null;
+    return [dom.resultModal, dom.statsModal, dom.helpModal, dom.leaderboardModal].find((layer) => !layer.hidden) || null;
   }
 
   function openModal(layer) {
@@ -1213,6 +1277,7 @@
 
   function closeModal(layer) {
     if (!layer || layer.hidden) return;
+    if (layer === dom.leaderboardModal) window.DailyBoard.stop();
     layer.hidden = true;
     if (!getOpenModal()) {
       document.body.classList.remove("is-modal-open");
@@ -1225,7 +1290,8 @@
   }
 
   function closeAllModals(silent) {
-    [dom.resultModal, dom.statsModal, dom.helpModal].forEach((layer) => {
+    window.DailyBoard.stop();
+    [dom.resultModal, dom.statsModal, dom.helpModal, dom.leaderboardModal].forEach((layer) => {
       if (layer) layer.hidden = true;
     });
     document.body.classList.remove("is-modal-open");
@@ -1366,6 +1432,7 @@
     });
   });
 
+  dom.leaderboardButton.addEventListener("click", openBoard);
   dom.helpButton.addEventListener("click", openHelpModal);
   dom.statsButton.addEventListener("click", openStatsModal);
 
@@ -1446,7 +1513,13 @@
     const actionTrigger = event.target.closest("[data-action]");
     if (!actionTrigger) return;
     const action = actionTrigger.dataset.action;
-    if (action === "new-practice") {
+    if (action === "open-board") {
+      openBoard();
+    } else if (action === "go-daily") {
+      closeAllModals();
+      switchMode("daily");
+      if (!dom.guessInput.disabled) dom.guessInput.focus();
+    } else if (action === "new-practice") {
       startNewPractice();
     } else if (action === "go-practice") {
       closeAllModals();
@@ -1472,23 +1545,44 @@
     trapFocus(event);
   });
 
+  function resumeDay() {
+    ensureTodaySession();
+    if (!dailyComplete()) checkDaily();
+  }
+  window.addEventListener("daily-standing", event => acceptStanding(event.detail));
+  window.addEventListener("storage", event => {
+    if (event.key !== STATE_KEY || !event.newValue) return;
+    const saved = readJSON(STATE_KEY);
+    const daily = cleanSession(saved?.daily, dateKey());
+    if (daily?.won && !state.daily.won && state.daily.date === daily.date) {
+      state.daily = daily;
+      stats = loadStats();
+      acceptStanding({ date: daily.date, me: null });
+    }
+  });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) ensureTodaySession();
+    if (!document.hidden) resumeDay();
   });
 
-  window.addEventListener("focus", ensureTodaySession);
+  function scheduleNextDay() {
+    const dayMs = 86400000;
+    const untilMidnight = dayMs - ((Date.now() + 8 * 3600000) % dayMs);
+    window.setTimeout(() => {
+      ensureTodaySession();
+      scheduleNextDay();
+    }, untilMidnight + 50);
+  }
+  scheduleNextDay();
+  window.addEventListener("focus", resumeDay);
   window.addEventListener("resize", () => {
     if (getOpenModal()) closeSuggestions();
   });
 
-  // 初始化
-  ensurePracticeSessionIfNeeded();
-  preloadSemanticEngine();
-
-  function ensurePracticeSessionIfNeeded() {
-    if (currentMode() === "practice") ensurePracticeSession();
-    renderAll();
-  }
+  // Restore the saved mode and game in one paint, before any network reply.
+  renderAll();
+  checkDaily();
+  dom.modeSwitch.hidden = false;
+  dom.mainContent.hidden = false;
 
   // 暴露少量只读调试信息，便于自动化测试与问题排查。
   window.WordSense = {
