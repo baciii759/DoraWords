@@ -1,0 +1,122 @@
+import { openMetrics } from "./metrics.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import data from "../data.js";
+
+const dayMs = 86400000;
+export function dayAt(time) {
+  return new Date(time + 8 * 3600000).toISOString().slice(0, 10);
+}
+
+export function targetFor(day) {
+  const offset = Math.max(0, (Date.parse(day + "T00:00:00Z") - Date.UTC(2026, 0, 1)) / dayMs);
+  return data.lexicon.indexOf(data.targets[(offset * 31 + 17) % data.targets.length]);
+}
+
+// The private browser identifier is independent of the editable public display name.
+export function browserKey(req, res) {
+  let token = /(?:^|;\s*)dw_player=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || "")?.[1];
+  if (!token) {
+    token = randomBytes(32).toString("hex");
+    const local = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(req.headers.host || "");
+    res.setHeader("Set-Cookie", "dw_player=" + token + "; HttpOnly; Path=/; SameSite=Lax; Max-Age=31536000" + (local ? "" : "; Secure"));
+  }
+  return createHash("sha256").update(token).digest("hex");
+}
+
+export function openBoard(dbPath = ":memory:", startedAt = Date.now()) {
+  if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA busy_timeout=3000;
+    PRAGMA journal_mode=WAL;
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE IF NOT EXISTS players (
+      id INTEGER PRIMARY KEY,
+      browser_key TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL COLLATE NOCASE UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS attempts (
+      day TEXT NOT NULL, player INTEGER NOT NULL REFERENCES players(id),
+      fingerprint TEXT NOT NULL,
+      PRIMARY KEY(day,player,fingerprint)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS finishes (
+      id INTEGER PRIMARY KEY, day TEXT NOT NULL,
+      player INTEGER NOT NULL REFERENCES players(id),
+      guesses INTEGER NOT NULL CHECK(guesses>0),
+      finished INTEGER NOT NULL, UNIQUE(day,player)
+    );
+    CREATE INDEX IF NOT EXISTS by_rank ON finishes(day,guesses,finished,id);
+  `);
+  const queryPlayer = db.prepare("SELECT id,name FROM players WHERE browser_key=?");
+  const newPlayer = db.prepare("INSERT OR IGNORE INTO players(browser_key,name) VALUES(?,?)");
+  const rename = db.prepare("UPDATE OR IGNORE players SET name=? WHERE id=?");
+  const finished = db.prepare("SELECT 1 FROM finishes WHERE day=? AND player=?");
+  const addGuess = db.prepare("INSERT OR IGNORE INTO attempts VALUES(?,?,?)");
+  const finish = db.prepare(`
+    INSERT INTO finishes(day,player,guesses,finished)
+    SELECT day,player,count(*),? FROM attempts WHERE day=? AND player=? GROUP BY day,player
+  `);
+  const clearGuesses = db.prepare("DELETE FROM attempts WHERE day=? AND player=?");
+  const clearPast = db.prepare("DELETE FROM attempts WHERE day<?");
+  const ranked = db.prepare(`
+    SELECT p.id,p.name,f.guesses,f.finished FROM finishes f JOIN players p ON p.id=f.player
+    WHERE day=? ORDER BY f.guesses ASC, f.finished ASC, f.id ASC
+  `);
+
+  function player(key) {
+    let row = queryPlayer.get(key);
+    while (!row) {
+      newPlayer.run(key, "玩家" + randomBytes(3).toString("hex").toUpperCase());
+      row = queryPlayer.get(key);
+    }
+    return row;
+  }
+
+  function list(day, current) {
+    const entries = ranked.all(day).map((row, index) => ({
+      rank: index + 1, name: row.name, guesses: row.guesses,
+      finishedAt: new Date(row.finished).toISOString(), mine: row.id === current.id
+    }));
+    return { date: day, player: { name: current.name }, total: entries.length,
+      entries, me: entries.find(row => row.mine) || null };
+  }
+
+  function record(day, key, word, exact, time) {
+    const current = player(key);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (finished.get(day, current.id)) {
+        db.exec("ROLLBACK");
+        return { locked: true, me: list(day, current).me };
+      }
+      clearPast.run(day);
+      // Use a per-player, per-day digest solely to deduplicate retries and multiple tabs.
+      const fingerprint = createHmac("sha256", key).update(day + "/" + word.toLowerCase()).digest("hex");
+      addGuess.run(day, current.id, fingerprint);
+      if (exact) {
+        finish.run(time, day, current.id);
+        clearGuesses.run(day, current.id);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    return { locked: false, me: exact ? list(day, current).me : null };
+  }
+  return {
+    ...openMetrics(db, startedAt),
+    list: (day, key) => list(day, player(key)),
+    standing(day, key) {
+      const current = queryPlayer.get(key);
+      return current && finished.get(day, current.id) ? list(day, current).me : null;
+    },
+    rename: (day, key, name) => rename.run(name, player(key).id).changes ? list(day, player(key)) : null,
+    record,
+    close: () => db.close()
+  };
+}

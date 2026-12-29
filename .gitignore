@@ -4,3 +4,10 @@ word-sense-game.zip
 # Local editor and OS files
 .DS_Store
 Thumbs.db
+
+# Server dependencies and downloaded model
+node_modules/
+models/
+var/
+*.sqlite*
+admin-access.json

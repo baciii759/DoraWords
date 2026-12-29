@@ -1,44 +1,14 @@
-# Third-Party Notices
+# 第三方声明
 
-本项目的页面与游戏逻辑为原创实现。运行时通过公开 CDN 下载以下第三方开源组件与模型，项目仓库本身未内置模型权重。
+DoraWords 在部署时安装分词器和推理运行库，并通过 `npm run model` 下载模型文件。仓库不含模型权重。运行时由 Node.js 进程加载本地文件。
 
-## BAAI/bge-small-zh-v1.5
+| 组件 | 作者或维护者 | 许可证 | 用途 |
+| --- | --- | --- | --- |
+| [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) | 北京智源人工智能研究院（BAAI） | MIT | 将中文词语编码成 512 维语义向量 |
+| [Xenova/bge-small-zh-v1.5](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781) | Xenova | MIT，继承上游模型许可 | 提供量化 ONNX 权重、分词器和配置 |
+| [@huggingface/tokenizers](https://github.com/huggingface/tokenizers.js) `0.3.0` | Hugging Face | Apache-2.0 | 服务端分词 |
+| [onnxruntime-web](https://github.com/microsoft/onnxruntime) `1.22.0-dev.20250409-89f8206ba4` | Microsoft | MIT | 在 Node.js 中通过 WebAssembly 执行 CPU 推理 |
 
-- 作者：Beijing Academy of Artificial Intelligence（BAAI，北京智源人工智能研究院）
-- 来源：https://huggingface.co/BAAI/bge-small-zh-v1.5
-- 许可证：MIT
-- 用途：中文语义向量模型，输出 512 维 embedding。
+模型文件由 Hugging Face 托管。部署脚本使用 Xenova 仓库的固定版本 `75c43b069aac4d136ba6bc1122f995fedcfd2781`，校验 `onnx/model_quantized.onnx`、`tokenizer.json` 与 `tokenizer_config.json`，不修改模型权重。
 
-## Xenova/bge-small-zh-v1.5
-
-- 维护者：Xenova
-- 来源：https://huggingface.co/Xenova/bge-small-zh-v1.5
-- 许可证：继承上游 BAAI 模型的 MIT 许可证
-- 用途：上述模型转换为 ONNX 格式的浏览器版本；运行时下载 `onnx/model_quantized.onnx`、分词器与配置，不修改模型权重。
-
-## Transformers.js
-
-- 作者：Hugging Face
-- 包名：`@huggingface/transformers@3.7.5`
-- 来源：https://github.com/huggingface/transformers.js
-- 许可证：Apache-2.0
-- 用途：在浏览器中加载 ONNX 模型、分词和运行特征提取管线。
-
-## ONNX Runtime Web
-
-- 作者：Microsoft
-- 来源：https://github.com/microsoft/onnxruntime
-- 许可证：MIT
-- 用途：由 Transformers.js 调用的 WebAssembly 推理运行时。
-
-## jsDelivr
-
-- 来源：https://www.jsdelivr.com/
-- 用途：提供 `@huggingface/transformers@3.7.5` 浏览器模块的 CDN 分发。
-
-## Hugging Face
-
-- 来源：https://huggingface.co/
-- 用途：提供 `Xenova/bge-small-zh-v1.5` 模型文件的下载托管。
-
-MIT 与 Apache-2.0 许可证允许使用、修改与再分发，但再分发相应代码或模型时应保留原版权与许可证声明。当前实现仅在浏览器中按需下载公开模型，不声称拥有 BAAI 模型或上述第三方软件的著作权。
+再分发相关组件或模型时，请保留上游版权声明、许可证和适用的 NOTICE 文件。
