@@ -157,7 +157,10 @@
       if (board) {
         version = typeof board.version === "string" ? board.version : "";
         render(board);
-        if (saving) setEditing(false);
+        if (saving) {
+          setEditing(false);
+          if (Array.isArray(board.newlyUnlocked)) window.Achievements?.notify(board.newlyUnlocked);
+        }
         refresh.querySelector("span").textContent = "刷新";
       }
       if (version) {

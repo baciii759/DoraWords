@@ -15,6 +15,8 @@ for (const [name, type] of Object.entries({
   "daily.css": "text/css",
   "app.js": "text/javascript",
   "leaderboard.js": "text/javascript",
+  "achievement-icons.js": "text/javascript",
+  "achievements.js": "text/javascript",
   "THIRD_PARTY_NOTICES.md": "text/plain"
 })) {
   assets.set("/" + name, { type, body: readFileSync(new URL("../" + name, import.meta.url)) });
@@ -44,7 +46,7 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
     ? process.env.DORAWORDS_ADMIN_PROXY ?? "" : null)
 } = {}) {
   const accountsOnly = gameProxy !== null;
-  const board = openBoard(dbPath, now(), pickDaily, rollout, accountsOnly);
+  const board = openBoard(dbPath, now(), pickDaily, rollout, accountsOnly, now);
   const allow = limiter();
   function playerKey(req, res) {
     const login = gatewayLogin(req);
@@ -107,6 +109,13 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       if (path === "/api/me") {
         return reply(200, { rtx: gatewayLogin(req) });
       }
+      if (path === "/api/achievements") {
+        try {
+          return reply(200, board.achievements.view(playerKey(req, res)));
+        } catch {
+          return reply(503, { error: "achievements_unavailable" });
+        }
+      }
       if (path === "/api/daily" || path === "/api/leaderboard") {
         try {
           const key = playerKey(req, res);
@@ -146,7 +155,9 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       }
     }
 
-    if (!["/api/score", "/api/profile", "/api/practice"].includes(path)) return reply(404, { error: "not_found" });
+    if (!["/api/score", "/api/profile", "/api/practice", "/api/achievements/read"].includes(path)) {
+      return reply(404, { error: "not_found" });
+    }
     if (req.method !== "POST") {
       res.setHeader("Allow", "POST");
       return reply(405, { error: "method_not_allowed" });
@@ -172,6 +183,18 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
     }
 
     const day = dayAt(now());
+    if (path === "/api/achievements/read") {
+      try {
+        const key = playerKey(req, res);
+        if (!allow(key, now())) {
+          res.setHeader("Retry-After", "1");
+          return reply(429, { error: "too_fast" });
+        }
+        return reply(200, board.achievements.markSeen(key));
+      } catch {
+        return reply(503, { error: "achievements_unavailable" });
+      }
+    }
     if (path === "/api/profile") {
       if (typeof guess?.name !== "string" || !/^[\u3400-\u9fffA-Za-z0-9]{2,12}$/.test(guess.name)) {
         return reply(400, { error: "invalid_name" });
@@ -238,21 +261,31 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       const result = legacy ? { score: value, exact, cosine } : { score: value, exact };
       const timestamp = now();
       if (!daily) {
-        if (!legacy && !board.puzzles.commitRound(key, guess.roundId, exact, timestamp)) return expired();
+        let newlyUnlocked = [];
+        if (!legacy) {
+          const committed = board.puzzles.commitRound(
+            key, guess.roundId, exact, timestamp, guess.word, value
+          );
+          if (!committed) return expired();
+          newlyUnlocked = committed.newlyUnlocked;
+        }
         try {
           board.recordPractice(timestamp, exact, board.playerId(key));
           capture(req, key);
         } catch {
           console.warn("Practice counter unavailable");
         }
-        return reply(200, result);
+        return reply(200, newlyUnlocked.length ? { ...result, newlyUnlocked } : result);
       }
       if (dayAt(timestamp) !== day) return reply(409, { error: "day_changed", date: dayAt(timestamp) });
-      const record = board.record(day, key, guess.word, exact, timestamp, gatewayLogin(req));
+      const record = board.record(day, key, guess.word, exact, timestamp, gatewayLogin(req), value);
       if (record.locked) return locked(record.me);
       if (!accountsOnly) capture(req, key);
       if (record.me) updates.changed();
-      return reply(200, { ...result, standing: record.me, ...dailyProgress(req, day, key, record.me) });
+      return reply(200, {
+        ...result, standing: record.me, ...dailyProgress(req, day, key, record.me),
+        ...(record.newlyUnlocked.length ? { newlyUnlocked: record.newlyUnlocked } : {})
+      });
     } catch {
       return reply(503, { error: "scoring_unavailable" });
     }

@@ -296,12 +296,16 @@ test("a daily puzzle never sends the answer, its index or the raw model result",
   const { player } = await fixture(t);
   const user = await player("小鸟");
   assert.equal((await user.daily()).date, today.date);
-  const miss = await user.guess({ ...today, word: "第一种猜测" });
+  const { newlyUnlocked, ...miss } = await user.guess({ ...today, word: "第一种猜测" });
   assert.deepEqual(miss, { score: 32, exact: false, standing: null });
+  assert.deepEqual(newlyUnlocked.map(item => item.id), ["daily-first"]);
   const win = await user.guess(today);
-  assert.deepEqual(Object.keys(win).sort(), ["exact", "score", "standing"]);
+  assert.ok(win.newlyUnlocked.some(item => item.id === "daily-win"));
   assert.equal(win.exact, true);
   assert.equal(win.score, 100);
+  const winCore = { ...win };
+  delete winCore.newlyUnlocked;
+  assert.deepEqual(Object.keys(winCore).sort(), ["exact", "score", "standing"]);
   assert.deepEqual((await user.daily()).me, win.standing);
   await user.guess(today, 409);
 });
@@ -325,7 +329,10 @@ test("practice IDs are opaque, bound to one browser, and expire on replacement o
   // Only the server-side mock scorer has access to the selected answer.
   const answer = lastTarget();
   assert.ok(!next.roundId.includes(answer));
-  assert.deepEqual(await owner.guess({ ...current, word: answer }), { score: 100, exact: true });
+  const won = await owner.guess({ ...current, word: answer });
+  assert.equal(won.score, 100);
+  assert.equal(won.exact, true);
+  assert.ok(won.newlyUnlocked.some(item => item.id === "three-step"));
   await owner.guess(current, 409);
   assert.equal((await owner.board()).total, 0);
 });

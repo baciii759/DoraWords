@@ -5,6 +5,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { openPuzzles } from "./puzzles.mjs";
+import { openAchievements } from "./achievements.mjs";
 
 const dayMs = 86400000;
 export function dayAt(time) {
@@ -22,7 +23,8 @@ export function browserKey(req, res) {
   return createHash("sha256").update(token).digest("hex");
 }
 
-export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily, rollout, accountsOnly = false) {
+export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily, rollout,
+  accountsOnly = false, clock = Date.now) {
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(dbPath);
   db.exec(`
@@ -48,7 +50,13 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
     CREATE INDEX IF NOT EXISTS by_rank ON finishes(day,guesses,finished,id);
   `);
   const metrics = openMetrics(db, startedAt, accountsOnly);
-  const puzzles = openPuzzles(db, pickDaily, dayAt(startedAt), rollout);
+  const achievements = openAchievements(db, clock);
+  const puzzles = openPuzzles(db, pickDaily, dayAt(startedAt), rollout, {
+    practiceOpened: (key, roundId, replacedRoundId) =>
+      achievements.practiceOpened(player(key).id, roundId, replacedRoundId),
+    practiceScored: (key, roundId, word, score, exact, timestamp) =>
+      achievements.practiceScored(player(key).id, roundId, word, score, exact, timestamp)
+  });
   const staffKey = openIdentities(db, dayAt(startedAt));
   if (accountsOnly) metrics.enableAccounts(staffKey);
   db.exec(`
@@ -104,7 +112,7 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
       entries, me: entries.find(row => row.mine) || null };
   }
 
-  function record(day, key, word, exact, time, login) {
+  function record(day, key, word, exact, time, login, score) {
     if (accountsOnly) {
       if (!login || staffKey(login)!==key) throw Error("Login required");
       metrics.purgeStaff(day);
@@ -121,19 +129,22 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
       const fingerprint = k => createHmac("sha256", k).update(day + "/" + word.toLowerCase()).digest("hex");
       const repeated = oldKeys.all(day, current.id).some(({ old_key }) =>
         hasGuess.get(day, current.id, fingerprint(old_key)));
-      if (!repeated) addGuess.run(day, current.id, fingerprint(key));
+      const firstGuess = !repeated && addGuess.run(day, current.id, fingerprint(key)).changes === 1;
       if (exact) {
         finish.run(time, day, current.id);
         clearGuesses.run(day, current.id);
       }
       // A first-guess win must already be visible to the filtered rank query.
       if (accountsOnly) metrics.captureStaff(day, key, login);
+      const standing = exact ? list(day, current).me : null;
+      const newlyUnlocked = achievements.dailyScored(current.id, day, word, exact, firstGuess,
+        standing?.rank ?? null, time, Number.isFinite(score) ? score : 0);
       db.exec("COMMIT");
+      return { locked: false, me: standing, newlyUnlocked };
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
     }
-    return { locked: false, me: exact ? list(day, current).me : null };
   }
   return {
     ...metrics,
@@ -146,7 +157,24 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
       const current = queryPlayer.get(key);
       return current && finished.get(day, current.id) ? list(day, current).me : null;
     },
-    rename: (day, key, name) => rename.run(name, player(key).id).changes ? list(day, player(key)) : null,
+    achievements,
+    rename(day, key, name) {
+      const current = player(key);
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (!rename.run(name, current.id).changes) {
+          db.exec("ROLLBACK");
+          return null;
+        }
+        const newlyUnlocked = achievements.renamed(current.id, clock());
+        const result = { ...list(day, { ...current, name }), newlyUnlocked };
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     record,
     close: () => db.close()
   };

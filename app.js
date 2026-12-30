@@ -43,6 +43,8 @@
     statusCard: $("#statusCard"),
     leaderboardModal: $("#leaderboardModal"),
     leaderboardButton: $("#leaderboardButton"),
+    achievementsModal: $("#achievementsModal"),
+    achievementsButton: $("#achievementsButton"),
     latestWord: $("#latestWord"),
     latestScore: $("#latestScore"),
     latestLabel: $("#latestLabel"),
@@ -87,6 +89,7 @@
   let dailyStanding = null;
   let dailyGuesses = 0;
   let checkingDay = null;
+  let resultUnlocks = [];
   const defaultHintHtml = dom.inputHint.innerHTML;
   const defaultInputPlaceholder = dom.guessInput.placeholder;
 
@@ -371,6 +374,7 @@
     if (state.daily.date !== today) {
       dailyStanding = null;
       dailyGuesses = 0;
+      resultUnlocks = [];
       state.daily = freshDaily(today);
       saveState();
       if (!dom.leaderboardModal.hidden) window.DailyBoard.load();
@@ -408,11 +412,14 @@
     const payload = session.date
       ? { mode: "daily", word, date: session.date }
       : { mode: "practice", word, roundId: session.roundId };
-    const { score, exact, standing, guesses } = await postJSON("/api/score", payload);
+    const { score, exact, standing, guesses, newlyUnlocked } = await postJSON("/api/score", payload);
     if (!Number.isFinite(score) || score < 0 || score > 100 || exact !== (score === 100)) {
       throw new Error("invalid_score");
     }
-    return { score, exact, standing, guesses };
+    return {
+      score, exact, standing, guesses,
+      newlyUnlocked: Array.isArray(newlyUnlocked) ? newlyUnlocked : []
+    };
   }
 
   function probability(value) {
@@ -671,6 +678,13 @@
     if (mode === "daily" && Number.isSafeInteger(result.guesses)) dailyGuesses = result.guesses;
     session.guesses.push({ w: word, score: result.score });
     const justEnded = Boolean(result.exact);
+    if (result.newlyUnlocked.length) {
+      if (justEnded) {
+        resultUnlocks = result.newlyUnlocked;
+      } else {
+        window.Achievements?.notify?.(result.newlyUnlocked);
+      }
+    }
     if (result.exact) {
       session.status = "won";
       session.won = true;
@@ -688,6 +702,9 @@
     clearInput();
     renderAll({ newWord: word });
     if (justEnded) {
+      if (mode === "daily" && resultUnlocks.length) {
+        window.setTimeout(() => window.Achievements?.refreshBadge?.(), 80);
+      }
       if (window.matchMedia("(max-width: 760px)").matches) dom.guessInput.blur();
       window.setTimeout(() => {
         if (currentSession() === session && !getOpenModal()) {
@@ -727,6 +744,7 @@
     ensureTodaySession();
     const nextMode = mode === "practice" ? "practice" : "daily";
     if (currentMode() === nextMode) return;
+    resultUnlocks = [];
     closeAllModals();
     state.mode = nextMode;
     if (nextMode === "practice") {
@@ -745,6 +763,7 @@
 
   async function loadPractice(action = "resume") {
     if (loadingPractice || (!migratingPractice && currentMode() !== "practice")) return;
+    if (action === "new") resultUnlocks = [];
     loadingPractice = true;
     practiceError = "";
     if (currentMode() === "practice") {
@@ -802,6 +821,7 @@
 
   function startNewPractice() {
     if (loadingPractice || scoringInFlight || currentMode() !== "practice") return;
+    resultUnlocks = [];
     closeAllModals();
     loadPractice("new");
   }
@@ -1104,6 +1124,17 @@
           '<button class="secondary-button" type="button" data-action="go-practice">去随机出题</button>'
         : '<button class="primary-button" type="button" data-action="new-practice">再玩一局</button>' +
           '<button class="secondary-button" type="button" data-action="share-result">分享战绩</button>';
+    const unlocked = resultUnlocks.length
+      ? '<div class="result-achievements"><div class="result-achievements__head"><span>本次新成就</span><strong>+' +
+        resultUnlocks.reduce((sum, item) => sum + item.points, 0) +
+        ' 成就点</strong></div><div class="result-achievements__list">' +
+        resultUnlocks.map(item =>
+          '<span class="result-achievement rarity--' + escapeHtml(item.rarity) + '">' +
+          '<i>' + (window.AchievementIcons?.render?.(item.icon) || "") + "</i>" +
+          '<span><small>' + escapeHtml(item.title) + "</small><strong>+" +
+          item.points + "</strong></span></span>"
+        ).join("") + "</div></div>"
+      : "";
     return (
       '<div class="result-emblem">' +
       icon +
@@ -1129,6 +1160,7 @@
       stats.dailyStreak +
       " 天</strong></div>" +
       "</div>" +
+      unlocked +
       (mode === "daily" ? '<button type="button" id="finishRank" class="daily-finish" data-action="open-board"><span>每日一题最速传说</span><strong>查看排名 →</strong></button>' : "") +
       '<div class="result-trace">' +
       trace +
@@ -1249,9 +1281,16 @@
     window.DailyBoard.load();
   }
 
+  function openAchievements() {
+    ensureTodaySession();
+    openModal(dom.achievementsModal);
+    window.Achievements.load();
+  }
+
   /* Modal management */
   function getOpenModal() {
-    return [dom.resultModal, dom.statsModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal].find((layer) => !layer.hidden) || null;
+    return [dom.resultModal, dom.statsModal, dom.achievementsModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal]
+      .find((layer) => !layer.hidden) || null;
   }
 
   function openModal(layer) {
@@ -1281,7 +1320,7 @@
 
   function closeAllModals(silent) {
     window.DailyBoard.stop();
-    [dom.resultModal, dom.statsModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal].forEach((layer) => {
+    [dom.resultModal, dom.statsModal, dom.achievementsModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal].forEach((layer) => {
       if (layer) layer.hidden = true;
     });
     document.body.classList.remove("is-modal-open");
@@ -1423,6 +1462,7 @@
   });
 
   dom.leaderboardButton.addEventListener("click", openBoard);
+  dom.achievementsButton.addEventListener("click", openAchievements);
   dom.updatesButton.addEventListener("click", () => openModal(dom.updatesModal));
   dom.helpButton.addEventListener("click", openHelpModal);
   dom.statsButton.addEventListener("click", openStatsModal);
@@ -1577,6 +1617,7 @@
   renderAll();
   if (migratingPractice || (currentMode() === "practice" && !state.practice.won)) loadPractice();
   if (currentMode() === "daily") checkDaily();
+  window.Achievements?.refreshBadge?.();
   dom.modeSwitch.hidden = false;
   dom.mainContent.hidden = false;
   if (window.location?.hash === "#updates") openModal(dom.updatesModal);

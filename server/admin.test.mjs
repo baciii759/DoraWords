@@ -204,8 +204,9 @@ test("private overview reports real daily activity, with no profile creation on 
     return response.json();
   }
   const word = "联调私有测试";
-  const daily = await post("/api/score", { mode: "daily", date: dayAt(clock), word });
+  const { newlyUnlocked, ...daily } = await post("/api/score", { mode: "daily", date: dayAt(clock), word });
   assert.deepEqual(daily, { exact: false, score: 34, standing: null });
+  assert.deepEqual(newlyUnlocked.map(item => item.id), ["daily-first"]);
   const { roundId } = await post("/api/practice", { action: "resume" });
   const practice = await post("/api/score", { mode: "practice", roundId, word });
   assert.deepEqual(practice, { exact: false, score: 34 });

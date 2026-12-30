@@ -46,7 +46,7 @@ function readLegacyWord(sealed) {
   }
 }
 
-export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({})) {
+export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({}), hooks = {}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS daily_puzzles (
       day TEXT PRIMARY KEY, word TEXT NOT NULL
@@ -172,6 +172,9 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({})) {
     const id = randomUUID();
     putRound.run(key, id, word, JSON.stringify([...recent, word].slice(-24)), timestamp);
     if (config?.practice === true) assignFull.run("practice", id);
+    const replaced = action === "new" && round && !round.complete && round.round_id !== id
+      ? round.round_id : null;
+    hooks.practiceOpened?.(key, id, replaced);
     return id;
   }
 
@@ -195,8 +198,12 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({})) {
       });
     },
     resolveRound: (key, id) => roundForScore(key, id)?.targetId,
-    commitRound(key, id, exact, timestamp) {
-      return touch.run(exact ? 1 : 0, timestamp, key, id).changes === 1;
+    commitRound(key, id, exact, timestamp, word, score) {
+      return write(() => {
+        if (touch.run(exact ? 1 : 0, timestamp, key, id).changes !== 1) return false;
+        const newlyUnlocked = hooks.practiceScored?.(key, id, word, score, exact, timestamp) ?? [];
+        return { newlyUnlocked };
+      });
     }
   };
 }

@@ -13,10 +13,12 @@
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2314221b'/%3E%3Ccircle cx='32' cy='32' r='18' fill='none' stroke='%23c8f36b' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='7' fill='%23ff6542'/%3E%3Ccircle cx='47' cy='17' r='4' fill='%23fffaf0'/%3E%3C/svg%3E"
     />
-    <link rel="stylesheet" href="styles.css?v=rank6" />
+    <link rel="stylesheet" href="styles.css?v=achievements1" />
     <link rel="stylesheet" href="daily.css?v=server4" />
     <script src="words.js?v=server4" defer></script>
     <script src="leaderboard.js?v=server4" defer></script>
+    <script src="achievement-icons.js?v=achievements1" defer></script>
+    <script src="achievements.js?v=achievements1" defer></script>
     <script src="app.js?v=rank6" defer></script>
   </head>
   <body>
@@ -81,6 +83,21 @@
               <path d="M6.5 3h11v6a5.5 5.5 0 0 1-11 0zM6.5 5H2.6v1.5a5.5 5.5 0 0 0 5 5.5M17.5 5h3.9v1.5a5.5 5.5 0 0 1-5 5.5M12 14.5V18m-4 3v-2.5h8V21m-10 0h12"></path>
             </svg>
             <span>榜单</span>
+          </button>
+          <button
+            class="icon-button icon-button--achievement"
+            id="achievementsButton"
+            type="button"
+            aria-label="查看成就"
+            aria-haspopup="dialog"
+            aria-controls="achievementsModal"
+            title="成就"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 3h8v5a4 4 0 0 1-8 0zM8 5H4v1.5A4.5 4.5 0 0 0 8.5 11M16 5h4v1.5a4.5 4.5 0 0 1-4.5 4.5M12 12v4m-3 4h6m-5-4h4l1 4H9z"></path>
+            </svg>
+            <span>成就</span>
+            <b class="achievement-badge" id="achievementBadge" hidden></b>
           </button>
           <button class="icon-button" id="helpButton" type="button" aria-label="查看玩法">
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -358,6 +375,28 @@
       </section>
     </div>
 
+    <div class="modal-layer" id="achievementsModal" hidden>
+      <div class="modal-backdrop" data-close-modal="achievementsModal"></div>
+      <section
+        class="modal achievements-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="achievementTitle"
+      >
+        <button
+          class="modal-close"
+          type="button"
+          data-close-modal="achievementsModal"
+          aria-label="关闭成就"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m7 7 10 10M17 7 7 17"></path>
+          </svg>
+        </button>
+        <div id="achievementContent"></div>
+      </section>
+    </div>
+
     <div class="modal-layer" id="leaderboardModal" hidden>
       <div class="modal-backdrop" data-close-modal="leaderboardModal"></div>
       <section class="modal board-modal" role="dialog" aria-modal="true" aria-labelledby="boardTitle">
@@ -512,5 +551,6 @@
 
     <canvas class="confetti" id="confetti" aria-hidden="true"></canvas>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div class="achievement-notices" id="achievementNotices" role="status" aria-live="polite"></div>
   </body>
 </html>

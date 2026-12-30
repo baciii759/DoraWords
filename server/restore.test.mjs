@@ -170,7 +170,10 @@ test("v3 migration imports the existing practice game and preserves guesses, mod
   assert.doesNotMatch([...store.values(),...messages].join(""), /秋天|夏天|"target"|"targetId"|"recent"/);
   const res=await request("/api/score", {method:"POST", headers:{"Content-Type":"application/json"},
     body:JSON.stringify({mode:"practice",roundId:saved.practice.roundId,word:"夏天"})});
-  assert.deepEqual(await res.json(),{exact:true,score:100});
+  const result=await res.json();
+  assert.equal(result.exact,true);
+  assert.equal(result.score,100);
+  assert.ok(result.newlyUnlocked.some(item=>item.id==="one-shot"));
 });
 
 test("migration keeps the old save intact if the network or local storage fails", async()=>{
