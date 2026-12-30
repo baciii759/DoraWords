@@ -61,13 +61,91 @@ test("only daily submitters participate, ranked winners precede unfinished playe
     date: today, players: 5, finished: 3, guesses: 11, practiceGuesses: 0, practiceWins: 0
   });
   assert.deepEqual(report.participants, [
-    { name: "甜橙", guesses: 1, finishedAt: new Date(now).toISOString(), rank: 1 },
-    { name: "咖啡", guesses: 2, finishedAt: new Date(now - 2000).toISOString(), rank: 2 },
-    { name: "红茶", guesses: 2, finishedAt: new Date(now - 2000).toISOString(), rank: 3 },
-    { name: "小鱼", guesses: 4, finishedAt: null, rank: null },
-    { name: "芒果", guesses: 2, finishedAt: null, rank: null }
+    { name: "甜橙", staffname: null, guesses: 1, finishedAt: new Date(now).toISOString(), rank: 1 },
+    { name: "咖啡", staffname: null, guesses: 2, finishedAt: new Date(now - 2000).toISOString(), rank: 2 },
+    { name: "红茶", staffname: null, guesses: 2, finishedAt: new Date(now - 2000).toISOString(), rank: 3 },
+    { name: "小鱼", staffname: null, guesses: 4, finishedAt: null, rank: null },
+    { name: "芒果", staffname: null, guesses: 2, finishedAt: null, rank: null }
   ]);
   assert.doesNotMatch(JSON.stringify(report), /key[1-6]|fingerprint|旁观者/);
+});
+
+test("daily logins backfill existing attempts and wins without creating profiles or changing totals", t => {
+  const { db, guesses, finish } = fixture(t);
+  guesses(1, 3);
+  guesses(2, 1);
+  finish(2, now);
+  const metrics = openMetrics(db, now);
+  const before = metrics.snapshot(now);
+  const login = (key, name) => metrics.captureStaff(today, key, name);
+  for (const bad of [null, undefined, ["test"], "a".repeat(65), "a,b", "a b", "123", ""]) {
+    assert.equal(login("key1", bad), false);
+  }
+  assert.equal(login("key6", "testViewer"), false);
+  assert.equal(login("absent", "testUnknown"), false);
+  assert.deepEqual(metrics.snapshot(now), before);
+  assert.equal(login("key1", "test-One.1"), true);
+  assert.equal(login("key1", "test-One.1"), false);
+  assert.equal(login("key2", "test_Two"), true);
+  assert.equal(login("key1", undefined), false);
+  const after = metrics.snapshot(now);
+  assert.deepEqual(after, {
+    ...before, participants: [
+      { ...before.participants[0], staffname: "test_Two" },
+      { ...before.participants[1], staffname: "test-One.1" }
+    ]
+  });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM daily_staff").get().n, 2);
+  assert.doesNotMatch(JSON.stringify(after.days), /test-One|test_Two|staffname/);
+  finish(1, now);
+  db.exec("UPDATE players SET name='茶杯' WHERE id=1");
+  const reopened = openMetrics(db, now);
+  assert.deepEqual(reopened.snapshot(now).participants[1], {
+    name: "茶杯", staffname: "test-One.1", guesses: 3, finishedAt: new Date(now).toISOString(), rank: 2
+  });
+});
+
+test("a browser with conflicting logins stays unattributed until the next Beijing day", t => {
+  const { db, guesses } = fixture(t);
+  const metrics = openMetrics(db, now);
+  guesses(1, 1);
+  metrics.captureStaff(today, "key1", "testOne");
+  metrics.captureStaff(today, "key1", "testTwo");
+  assert.equal(metrics.snapshot(now).participants[0].staffname, null);
+  const reopened = openMetrics(db, now);
+  for (const name of ["testOne", "testTwo", "testThree"]) {
+    reopened.captureStaff(today, "key1", name);
+    assert.equal(reopened.snapshot(now).participants[0].staffname, null);
+  }
+  const tomorrow = "2026-12-30";
+  reopened.purgeStaff(tomorrow);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM daily_staff").get().n, 0);
+  assert.equal(reopened.captureStaff(today, "key1", "testLate"), false);
+  assert.equal(reopened.captureStaff(tomorrow, "key1", "testTwo"), false);
+  guesses(1, 1, tomorrow);
+  assert.equal(reopened.snapshot(midnight).participants[0].staffname, null);
+  reopened.captureStaff(tomorrow, "key1", "testTwo");
+  assert.equal(reopened.snapshot(midnight).participants[0].staffname, "testTwo");
+});
+
+test("staff associations expire on rollover even if the browser never plays again", t => {
+  const { db, guesses, finish } = fixture(t);
+  const metrics = openMetrics(db, now);
+  guesses(1, 2);
+  guesses(2, 1);
+  finish(1, now);
+  const count = db.prepare("SELECT count(*) AS n FROM daily_staff");
+  metrics.captureStaff(today, "key1", "testFinish");
+  metrics.captureStaff(today, "key2", "testPlaying");
+  assert.equal(count.get().n, 2);
+  const before = metrics.snapshot(midnight - 1);
+  const after = metrics.snapshot(midnight);
+  assert.equal(count.get().n, 0);
+  assert.deepEqual(after.days.at(-2), before.days.at(-1));
+  assert.doesNotMatch(JSON.stringify(after), /testFinish|testPlaying/);
+  db.exec("INSERT INTO daily_staff VALUES('2026-12-29',1,'testRestart')");
+  openMetrics(db, midnight);
+  assert.equal(count.get().n, 0);
 });
 
 test("migration preserves totals after rollover, cleanup rollback and reopening", t => {
@@ -117,4 +195,61 @@ test("practice counts only requests and wins, split at Beijing midnight", t => {
   assert.equal(report.days.at(-1).guesses, 0);
   assert.equal(report.profileCount, 6);
   assert.deepEqual(report.participants, []);
+  assert.deepEqual(report.practiceParticipants, []);
+});
+
+test("practice details cover only attributed requests, preserving earlier aggregate totals", t => {
+  const { db } = fixture(t);
+  const metrics = openMetrics(db, now - 10000);
+  metrics.recordPractice(now - 8000, true); // Before per-player accounting.
+  assert.deepEqual(metrics.snapshot(now).practiceParticipants, []);
+  assert.equal(metrics.captureStaff(today, "key1", "testOne"), false);
+  metrics.recordPractice(now, true, 1);
+  metrics.recordPractice(now, false, 2);
+  metrics.recordPractice(now, true, 2);
+  metrics.recordPractice(now, true, 2);
+  metrics.captureStaff(today, "key2", "testTwo");
+  const report = metrics.snapshot(now);
+  assert.deepEqual(report.participants, []);
+  assert.deepEqual(report.practiceParticipants, [
+    { name: "咖啡", staffname: "testTwo", guesses: 3, wins: 2 },
+    { name: "红茶", staffname: null, guesses: 1, wins: 1 }
+  ]);
+  assert.deepEqual(report.days.at(-1), {
+    date: today, players: 0, finished: 0, guesses: 0, practiceGuesses: 5, practiceWins: 4
+  });
+  assert.doesNotMatch(JSON.stringify(report), /key[1-6]|browser_key|fingerprint/);
+  const reopened = openMetrics(db, now);
+  assert.deepEqual(reopened.snapshot(now), report);
+  db.exec("UPDATE players SET name='乌龙茶' WHERE id=1");
+  assert.equal(reopened.captureStaff(today, "key1", "testOne"), true);
+  assert.deepEqual(reopened.snapshot(now).practiceParticipants[1],
+    { name: "乌龙茶", staffname: "testOne", guesses: 1, wins: 1 });
+});
+
+test("the same browser shares daily and practice attribution but keeps counts separate", t => {
+  const { db, guesses } = fixture(t);
+  const metrics = openMetrics(db, now);
+  metrics.recordPractice(now, true, 1);
+  metrics.captureStaff(today, "key1", "testShared");
+  guesses(1, 2);
+  const initial = metrics.snapshot(now);
+  assert.equal(initial.participants[0].staffname, "testShared");
+  assert.equal(initial.participants[0].guesses, 2);
+  assert.equal(initial.practiceParticipants[0].staffname, "testShared");
+  assert.equal(initial.practiceParticipants[0].guesses, 1);
+  metrics.captureStaff(today, "key1", "testOther");
+  metrics.captureStaff(today, "key1", "testShared");
+  const conflict = metrics.snapshot(now);
+  assert.equal(conflict.participants[0].staffname, null);
+  assert.equal(conflict.practiceParticipants[0].staffname, null);
+  assert.deepEqual(conflict.days, initial.days);
+  metrics.purgeStaff("2026-12-30");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM daily_practice").get().n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM daily_staff").get().n, 0);
+  assert.deepEqual(metrics.snapshot(midnight).practiceParticipants, []);
+  metrics.recordPractice(midnight, false, 1);
+  const next = metrics.snapshot(midnight);
+  assert.deepEqual(next.days.at(-2), initial.days.at(-1));
+  assert.deepEqual(next.practiceParticipants, [{ name: "红茶", staffname: null, guesses: 1, wins: 0 }]);
 });

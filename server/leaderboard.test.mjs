@@ -8,13 +8,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import data from "../data.js";
 import { createApp } from "./http.mjs";
 
-function puzzle(date) {
-  const days = (Date.parse(date) - Date.UTC(2026, 0, 1)) / 86400000;
-  const target = data.targets[(days * 31 + 17) % data.targets.length];
-  return { mode: "daily", date, word: target.w, targetId: data.lexicon.indexOf(target) };
+const today = { mode: "daily", date: "2026-12-29", word: "夏天" };
+const tomorrow = { mode: "daily", date: "2026-12-30", word: "冬天" };
+function pickDaily(day) {
+  const puzzle = [today, tomorrow].find(item => item.date === day);
+  return data.lexicon.findIndex(entry => entry.w === puzzle.word);
 }
-const today = puzzle("2026-12-29");
-const tomorrow = puzzle("2026-12-30");
 
 async function score({ word, targetId }) {
   const exact = word.toLowerCase() === data.lexicon[targetId].w.toLowerCase();
@@ -25,14 +24,17 @@ async function fixture(t, persistent = false) {
   let clock = Date.parse("2026-12-29T08:00:00.000Z");
   const dir = persistent ? await mkdtemp(join(tmpdir(), "dorawords-")) : null;
   const dbPath = dir ? join(dir, "board.sqlite") : ":memory:";
-  let server, base;
+  let server, base, lastTarget;
   async function stop() {
     if (!server?.listening) return;
     await new Promise((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
   }
   async function restart() {
     await stop();
-    server = createApp(score, { dbPath, now: () => clock });
+    server = createApp(guess => {
+      lastTarget = data.lexicon[guess.targetId].w;
+      return score(guess);
+    }, { dbPath, now: () => clock, pickDaily });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     base = "http://127.0.0.1:" + server.address().port;
@@ -51,14 +53,18 @@ async function fixture(t, persistent = false) {
       const response = await fetch(base + path, {
         method: body ? "POST" : "GET", headers, body: JSON.stringify(body), signal
       });
-      assert.equal(response.status, expected, path);
+      const statuses = Array.isArray(expected) ? expected : [expected];
+      assert.ok(statuses.includes(response.status),
+        path + " expected " + expected + ", received " + response.status);
       const issued = response.headers.get("set-cookie");
       if (!cookie || issued) {
         assert.match(issued, /;\s*HttpOnly\b/i);
         cookie = issued.split(";")[0];
       }
-      if (response.ok) return response.json();
-      await response.text();
+      const text = await response.text();
+      assert.doesNotMatch(text, /"(target|targetId|answer|cosine|staffname)"\s*:/i, path);
+      assert.ok(!text.includes(today.word) && !text.includes(tomorrow.word), path);
+      if (response.ok) return JSON.parse(text);
     }
     const board = () => request("/api/leaderboard");
     const daily = () => request("/api/daily");
@@ -70,12 +76,13 @@ async function fixture(t, persistent = false) {
     };
     const rename = (name, expected) => request("/api/profile", { name }, expected);
     const guess = (payload, expected) => request("/api/score", payload, expected);
+    const practice = action => request("/api/practice", { action });
     const initial = await board();
     assert.ok(initial.player.name);
     if (name) assert.equal((await rename(name)).player.name, name);
-    return { board, daily, watch, rename, guess };
+    return { board, daily, watch, rename, guess, practice };
   }
-  return { player, restart, at: iso => { clock = Date.parse(iso); } };
+  return { player, restart, at: iso => { clock = Date.parse(iso); }, lastTarget: () => lastTarget };
 }
 
 test("daily wins rank by fewer attempts first, then earlier server completion", async t => {
@@ -143,12 +150,18 @@ test("duplicate guesses count once, then the first win locks daily play until Be
   assert.deepEqual((await user.daily()).me, nextWin.standing);
 });
 
-test("practice, mismatched puzzles and expired dates do not enter the daily board", async t => {
+test("practice, client-supplied targets and expired dates do not enter the daily board", async t => {
   const { player, at } = await fixture(t);
   const user = await player("雪豹");
-  await user.guess({ word: today.word, targetId: today.targetId });
+  const { roundId } = await user.practice("resume");
+  const targetId = pickDaily(today.date);
+  await user.guess({ word: today.word, targetId }, 400);
+  await user.guess({ ...today, targetId }, 400);
+  await user.guess({ ...today, targetId: null }, 400);
+  await user.guess({ mode: "practice", word: today.word, roundId, targetId }, 400);
+  const practice = await user.guess({ mode: "practice", word: "练习猜词", roundId });
+  assert.deepEqual(practice, { exact: false, score: 32 });
   await user.guess(tomorrow, 409);
-  await user.guess({ ...tomorrow, date: today.date }, 409);
   assert.equal((await user.board()).total, 0);
   at("2026-12-29T15:59:59.999Z");
   await user.guess(today);
@@ -251,7 +264,7 @@ test("reconnecting with a stale version catches intervening changes and Beijing 
 });
 
 test("gateway login is private, optional, and never a public nickname or an authorization key", async t => {
-  const server = createApp(score, { now: () => Date.parse("2026-12-29T08:00:00.000Z") });
+  const server = createApp(score, { now: () => Date.parse("2026-12-29T08:00:00.000Z"), pickDaily });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
@@ -269,8 +282,84 @@ test("gateway login is private, optional, and never a public nickname or an auth
 test("two simultaneous winning attempts accept only one, and practice stays playable", async t => {
   const { player } = await fixture(t);
   const user = await player("向日葵");
-  await Promise.all([user.guess(today), user.guess(today, 409)]);
+  const attempts = await Promise.all([user.guess(today, [200, 409]), user.guess(today, [200, 409])]);
+  assert.equal(attempts.filter(Boolean).length, 1);
+  assert.equal(attempts.find(Boolean).exact, true);
   assert.equal((await user.daily()).me.guesses, 1);
-  assert.ok((await user.guess({word:today.word,targetId:today.targetId})).exact);
+  const { roundId } = await user.practice("new");
+  assert.deepEqual(await user.guess({ mode: "practice", roundId, word: "通关后的练习" }),
+    { score: 32, exact: false });
   assert.equal((await user.board()).total, 1);
+});
+
+test("a daily puzzle never sends the answer, its index or the raw model result", async t => {
+  const { player } = await fixture(t);
+  const user = await player("小鸟");
+  assert.equal((await user.daily()).date, today.date);
+  const miss = await user.guess({ ...today, word: "第一种猜测" });
+  assert.deepEqual(miss, { score: 32, exact: false, standing: null });
+  const win = await user.guess(today);
+  assert.deepEqual(Object.keys(win).sort(), ["exact", "score", "standing"]);
+  assert.equal(win.exact, true);
+  assert.equal(win.score, 100);
+  assert.deepEqual((await user.daily()).me, win.standing);
+  await user.guess(today, 409);
+});
+
+test("practice IDs are opaque, bound to one browser, and expire on replacement or win", async t => {
+  const { player, lastTarget } = await fixture(t);
+  const owner = await player("小熊");
+  const guest = await player("小羊");
+  const original = await owner.practice("resume");
+  assert.deepEqual(Object.keys(original), ["roundId"]);
+  assert.equal(typeof original.roundId, "string");
+  assert.ok(original.roundId.length > 0);
+  assert.deepEqual(await owner.practice("resume"), original);
+  const stale = { mode: "practice", roundId: original.roundId, word: "场景测试" };
+  await guest.guess(stale, 409);
+  const next = await owner.practice("new");
+  assert.notEqual(next.roundId, original.roundId);
+  await owner.guess(stale, 409);
+  const current = { ...stale, roundId: next.roundId };
+  assert.deepEqual(await owner.guess(current), { score: 32, exact: false });
+  // Only the server-side mock scorer has access to the selected answer.
+  const answer = lastTarget();
+  assert.ok(!next.roundId.includes(answer));
+  assert.deepEqual(await owner.guess({ ...current, word: answer }), { score: 100, exact: true });
+  await owner.guess(current, 409);
+  assert.equal((await owner.board()).total, 0);
+});
+
+test("pre-upgrade tabs keep playing on the cutover day without choosing the server's daily answer", async t => {
+  let instant = Date.parse("2026-12-29T08:00:00Z");
+  const app=createApp(score,{now:()=>instant,pickDaily});
+  app.listen(0,"127.0.0.1");
+  await once(app,"listening");
+  t.after(()=>app.close());
+  const base="http://127.0.0.1:"+app.address().port;
+  const home=await fetch(base+"/");
+  const cookie=home.headers.get("set-cookie").split(";")[0];
+  const submit=(body, extra={})=>fetch(base+"/api/score",{
+    method:"POST",headers:{"Content-Type":"application/json",cookie,"sec-fetch-site":"same-origin",...extra},
+    body:JSON.stringify(body)
+  });
+  const legacy={word:"词库外测试",targetId:pickDaily(tomorrow.date)};
+  const practice=await(await submit(legacy)).json();
+  assert.equal(practice.exact,false);
+  assert.ok(Number.isFinite(practice.cosine));
+  const fake={...today,targetId:legacy.targetId,word:tomorrow.word};
+  assert.equal((await submit(fake,{"x-dorawords-client":"4"})).status,400);
+  const rejectedGuess=await(await submit(fake)).json();
+  assert.equal(rejectedGuess.exact,false);
+  const win=await(await submit({...today,targetId:legacy.targetId})).json();
+  assert.equal(win.exact,true);
+  assert.equal(win.standing.guesses,2);
+  assert.equal((await submit({...today,targetId:legacy.targetId})).status,409);
+  instant+=86400000;
+  const stale=await submit({...tomorrow,targetId:legacy.targetId});
+  assert.equal(stale.status,409);
+  assert.equal((await stale.json()).error,"day_changed");
+  const current=await(await submit(tomorrow,{"x-dorawords-client":"4"})).json();
+  assert.equal(current.exact,true);
+  assert.ok(!("cosine" in current));
 });

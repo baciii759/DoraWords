@@ -171,6 +171,14 @@
       return board;
     } catch (error) {
       if (pending !== controller) return;
+      if (error.message === "401" || error.message === "403") {
+        setEditing(false);
+        byId("Profile").hidden = true;
+        showMessage("请通过公司网关登录后刷新");
+        setLive("需要登录");
+        active = false;
+        return;
+      }
       if (saving) {
         byId("Hint").textContent = error.message === "409" ? "昵称已被使用，请换一个" : "保存失败，请重试";
         input.setAttribute("aria-invalid", "true");

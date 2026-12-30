@@ -14,7 +14,8 @@ const ranges = [
 ];
 const limit = 8;
 let data, group = null, order = 0, page = 0, period = 7, selectedDay = null;
-let automatic = true, timer, pending;
+let practice = false, practiceOrder = -1;
+let automatic = true, timer, pending, midnightTimer;
 
 function text(id, value) { $(id).textContent = value; }
 function number(value, unit = "") { return value == null ? "—" : fmt.format(value) + unit; }
@@ -49,14 +50,20 @@ function avatar(name) {
 function inRange(value, range) { return value >= range.min && value <= range.max; }
 
 function renderTable() {
+  if (!data) return;
   const query = $("filter").value.trim().toLowerCase();
   const status = $("status").value;
-  const rows = data.participants.filter(r =>
-    (status === "all" || (status === "done") === (r.rank != null)) &&
-    r.name.toLowerCase().includes(query) && (!group || inRange(r.guesses,group)));
-  if (order) rows.sort((a,b) => (a.guesses-b.guesses)*order);
+  const participants = practice ? data.practiceParticipants : data.participants;
+  const rows = participants.filter(r =>
+    (practice || status === "all" || (status === "done") === (r.rank != null)) &&
+    (r.name.toLowerCase().includes(query) || r.staffname?.toLowerCase().includes(query)) &&
+    (practice || !group || inRange(r.guesses,group)));
+  const direction = practice ? practiceOrder : order;
+  if (direction) rows.sort((a,b) => (a.guesses-b.guesses)*direction);
+  $("sort").parentElement.setAttribute("aria-sort",direction===0 ? "none" : direction===1 ? "ascending" : "descending");
+  text("sortArrow",direction===0 ? "↕" : direction===1 ? "↑" : "↓");
   text("count", number(rows.length));
-  $("removeRange").parentElement.hidden = !group;
+  $("removeRange").parentElement.hidden = practice || !group;
   if (group) text("removeRange", group.label + "  ×");
   const pages = Math.max(1, Math.ceil(rows.length/limit));
   page = Math.min(page, pages-1);
@@ -64,8 +71,18 @@ function renderTable() {
   body.replaceChildren(...rows.slice(page*limit,(page+1)*limit).map(row => {
     const tr = element("tr");
     const player = element("div", null, "person");
-    player.append(avatar(row.name), element("span", row.name));
+    const identity = element("div", null, "identity");
+    identity.append(
+      element("strong", row.staffname ?? "未获取", row.staffname ? "account" : "unknown"),
+      element("span", row.name, "nickname")
+    );
+    player.append(avatar(row.name), identity);
     tr.insertCell().append(player);
+    if (practice) {
+      tr.insertCell().textContent = number(row.guesses);
+      tr.insertCell().textContent = number(row.wins);
+      return tr;
+    }
     tr.insertCell().append(element("span", row.rank ? "已通关" : "未通关", "badge" + (row.rank ? " done" : "")));
     tr.insertCell().textContent = number(row.guesses);
     tr.insertCell().textContent = row.finishedAt ? clock.format(new Date(row.finishedAt)) : "—";
@@ -73,11 +90,26 @@ function renderTable() {
     return tr;
   }));
   $("empty").hidden = rows.length > 0;
-  text("empty", data.participants.length ? "没有符合条件的玩家" : "今天还没有人开始挑战");
+  text("empty", participants.length ? "没有符合条件的玩家" :
+    practice ? "今天还没有可显示的随机题明细" : "今天还没有人开始挑战");
   $("pages").hidden = pages < 2;
   text("pageInfo","第 " + (page + 1) + " / " + pages + " 页");
   $("prev").disabled = page === 0;
   $("next").disabled = page === pages-1;
+}
+
+function switchDetails(showPractice) {
+  practice = showPractice;
+  page = 0;
+  $("dailyMode").setAttribute("aria-pressed",String(!practice));
+  $("practiceMode").setAttribute("aria-pressed",String(practice));
+  $("participants").setAttribute("aria-label",practice ? "今日随机题玩家" : "今日每日题玩家");
+  $("participants").classList.toggle("randomTable",practice);
+  for (const id of ["stateHead","rankHead","status"]) $(id).hidden = practice;
+  $("practiceNote").hidden = !practice;
+  text("sortName",practice ? "评分" : "猜测");
+  text("outcomeHead",practice ? "命中次数" : "通关时间");
+  renderTable();
 }
 
 const buckets = ranges.map(range => {
@@ -90,9 +122,8 @@ const buckets = ranges.map(range => {
   btn.append(element("span",range.label),track,total);
   btn.addEventListener("click", () => {
     group = group === range ? null : range;
-    page = 0;
     renderDistribution();
-    renderTable();
+    switchDetails(false);
     if (group && window.matchMedia("(max-width:860px)").matches) $("count").scrollIntoView({block:"center"});
   });
   $("bars").append(btn);
@@ -163,23 +194,33 @@ function renderTrend() {
 function render(snapshot) {
   if (snapshot.date !== data?.date) {
     group = null; selectedDay = null; page = 0;
+    $("filter").value = "";
   }
   const unchanged = data && data.date === snapshot.date &&
     JSON.stringify(data.days) === JSON.stringify(snapshot.days) &&
     JSON.stringify(data.participants) === JSON.stringify(snapshot.participants) &&
+    JSON.stringify(data.practiceParticipants) === JSON.stringify(snapshot.practiceParticipants) &&
     data.profileCount === snapshot.profileCount;
   data = snapshot;
   $("content").hidden = false;
   $("error").hidden = true;
   document.body.classList.remove("stale");
   const now = new Date(data.generatedAt);
+  // Expire the private rows even if automatic refresh is paused or the network drops.
+  clearTimeout(midnightTimer);
+  const untilMidnight = 86400000 - ((now.getTime() + 28800000) % 86400000);
+  midnightTimer = setTimeout(() => {
+    clearParticipants();
+    text("date","已到新的一天，请刷新查看今日数据");
+    if (automatic && !document.hidden) load();
+  }, untilMidnight);
   text("date", calendar.format(now) + " · 北京时间");
   text("last", clock.format(now));
   if (unchanged) return;
   const today = data.days.at(-1);
   const {players,guesses,finished} = today;
   const wins = data.participants.filter(p => p.finishedAt);
-  metric("players",players,"人","提交过猜测的玩家");
+  metric("players",players,"人",data.accountsOnly ? "今日已猜词的有效账号，按账号去重" : "提交过猜测的玩家");
   metric("guesses",guesses,"次",players ? "人均猜测 " + number(guesses/players," 次") : "等待首个猜测");
   metric("finished",finished,"人",number(players-finished," 人尚未通关"));
   metric("rate",players ? 100*finished/players : null,"%",wins.length ? "最少 " + number(wins[0].guesses," 次猜中") : "暂无通关记录");
@@ -187,11 +228,19 @@ function render(snapshot) {
   text("practiceWins",number(today.practiceWins));
   const started = new Date(data.practiceSince);
   const sinceDay = new Date(started.getTime()+28800000).toISOString().slice(0,10);
-  text("practiceStart", sinceDay===data.date ? "今日 " + clock.format(started) + " 起统计" : "自 " + sinceDay + " 起统计");
+  text("practiceStart", data.accountsOnly ? "仅统计有效账号的评分请求" : sinceDay===data.date ? "今日 " + clock.format(started) + " 起统计" : "自 " + sinceDay + " 起统计");
   text("profiles",number(data.profileCount));
   renderTable();
   renderDistribution();
   renderTrend();
+}
+
+function clearParticipants() {
+  clearTimeout(midnightTimer);
+  $("content").hidden = true;
+  $("rows").replaceChildren();
+  $("filter").value = "";
+  data = null;
 }
 
 function reschedule() {
@@ -209,8 +258,7 @@ async function load() {
       cache:"no-store", credentials:"same-origin", redirect:"error",signal:controller.signal
     });
     if (response.status === 403 || response.status === 404) {
-      $("content").hidden = true;
-      data = null;
+      clearParticipants();
       automatic = false;
       syncAuto();
       throw new Error("denied");
@@ -222,7 +270,7 @@ async function load() {
     if (pending!==controller) return;
     document.body.classList.add("stale");
     if (!data) text("date","暂时无法读取数据");
-    text("error",err.message==="denied" ? "访问权限已失效，请使用已授权的浏览器重新打开看板。" :
+    text("error",err.message==="denied" ? "当前账号无权访问，请使用看板所有者的账号重新登录。" :
       data ? "刷新失败，当前显示上次成功获取的数据。" : "数据读取失败，请检查登录状态或网络后重试。");
     $("error").hidden = false;
   } finally {
@@ -241,6 +289,8 @@ function syncAuto() {
   $("auto").title = automatic ? "每 15 秒刷新，点击暂停" : "恢复自动刷新";
 }
 $("reload").addEventListener("click",load);
+$("dailyMode").addEventListener("click",()=>switchDetails(false));
+$("practiceMode").addEventListener("click",()=>switchDetails(true));
 $("auto").addEventListener("click",()=>{
   automatic=!automatic; syncAuto(); reschedule(); if(automatic) load();
 });
@@ -249,9 +299,8 @@ $("removeRange").addEventListener("click",()=>{group=null;page=0;renderDistribut
 $("prev").addEventListener("click",()=>{page--;renderTable();});
 $("next").addEventListener("click",()=>{page++;renderTable();});
 $("sort").addEventListener("click",()=>{
-  order=order===0 ? -1 : order===-1 ? 1 : 0;
-  $("sort").parentElement.setAttribute("aria-sort",order===0 ? "none" : order===1 ? "ascending" : "descending");
-  $("sort").querySelector("span").textContent=order===0 ? "↕" : order===1 ? "↑" : "↓";
+  if (practice) practiceOrder = -practiceOrder;
+  else order=order===0 ? -1 : order===-1 ? 1 : 0;
   page=0; renderTable();
 });
 const periods = [...document.querySelectorAll("[data-days]")];
@@ -266,7 +315,7 @@ document.addEventListener("visibilitychange",()=>{
   if (!document.hidden && automatic) load();
 });
 window.addEventListener("pagehide", () => {
-  $("content").hidden = true;
+  clearParticipants();
   if (pending) pending.abort();
   pending=null;
   clearTimeout(timer);

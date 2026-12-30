@@ -1,7 +1,9 @@
+import { accountReport } from "./account-report.mjs";
+
 const dayMs = 86400000;
 const dayAt = ms => new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
 
-export function openMetrics(db, startedAt = Date.now()) {
+export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS metrics_start (
       id INTEGER PRIMARY KEY CHECK (id=1),
@@ -13,6 +15,14 @@ export function openMetrics(db, startedAt = Date.now()) {
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS archived_attempts (
       day TEXT PRIMARY KEY, players INTEGER NOT NULL, guesses INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS daily_staff (
+      day TEXT NOT NULL, player INTEGER NOT NULL REFERENCES players(id),
+      staffname TEXT, PRIMARY KEY(day,player)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS daily_practice (
+      day TEXT NOT NULL, player INTEGER NOT NULL REFERENCES players(id),
+      guesses INTEGER NOT NULL, wins INTEGER NOT NULL, PRIMARY KEY(day,player)
     ) WITHOUT ROWID;
 
     -- A win writes finishes before deleting its attempts. Only archive the
@@ -40,9 +50,59 @@ export function openMetrics(db, startedAt = Date.now()) {
     "SELECT started,daily_since FROM metrics_start WHERE id=1"
   ).get();
   const practiceDay = dayAt(started);
+  // Keep this association separate from permanent player profiles and daily totals.
+  const clearStaff = db.prepare("DELETE FROM daily_staff WHERE day < ?");
+  const clearPractice = db.prepare("DELETE FROM daily_practice WHERE day < ?");
+  const addStaff = db.prepare(`
+    INSERT INTO daily_staff(day,player,staffname)
+    SELECT $day,p.id,$staffname FROM players p
+    WHERE p.browser_key=$key AND (
+      EXISTS (SELECT 1 FROM attempts WHERE day=$day AND player=p.id) OR
+      EXISTS (SELECT 1 FROM finishes WHERE day=$day AND player=p.id) OR
+      EXISTS (SELECT 1 FROM daily_practice WHERE day=$day AND player=p.id)
+    )
+    -- Conflicting logins on one browser make attribution ambiguous for the rest of the day.
+    ON CONFLICT(day,player) DO UPDATE SET staffname=NULL
+    WHERE daily_staff.staffname IS NOT NULL AND daily_staff.staffname <> excluded.staffname
+  `);
+  let accounts;
+  let staffDay = "";
+  function purgeStaff(day) {
+    if (day <= staffDay) return;
+    db.exec("SAVEPOINT day_rollover");
+    try {
+      accounts?.archiveBefore(day);
+      clearStaff.run(day);
+      clearPractice.run(day);
+      db.exec("RELEASE day_rollover");
+      staffDay = day;
+    } catch (error) {
+      db.exec("ROLLBACK TO day_rollover; RELEASE day_rollover");
+      throw error;
+    }
+  }
+  if (!accountsOnly) purgeStaff(dayAt(startedAt));
+  function enableAccounts(staffKey) {
+    accounts = accountReport(db, staffKey, started);
+    purgeStaff(dayAt(startedAt));
+  }
+
+  function captureStaff(day, key, staffname) {
+    purgeStaff(day);
+    // Ignore in-flight requests for the previous day and never infer a login from the nickname.
+    if (day !== staffDay || typeof key !== "string" || !key ||
+        typeof staffname !== "string" || !/^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/.test(staffname)) return false;
+    return addStaff.run({ day, key, staffname }).changes === 1;
+  }
+
   const record = db.prepare(`
     INSERT INTO practice_totals(day,guesses,wins) VALUES (?,1,?)
     ON CONFLICT(day) DO UPDATE SET guesses=guesses+1, wins=wins+excluded.wins
+  `);
+  const recordPlayer = db.prepare(`
+    INSERT INTO daily_practice(day,player,guesses,wins)
+    SELECT ?,id,1,? FROM players WHERE id=?
+    ON CONFLICT(day,player) DO UPDATE SET guesses=guesses+1, wins=wins+excluded.wins
   `);
   const counts = db.prepare(`
     SELECT count(*) AS profiles, (SELECT min(day) FROM finishes) AS firstWin FROM players
@@ -61,17 +121,26 @@ export function openMetrics(db, startedAt = Date.now()) {
       FROM totals GROUP BY day
   `);
   const practice = db.prepare("SELECT day,guesses,wins FROM practice_totals WHERE day BETWEEN ? AND ?");
+  const practiceRows = db.prepare(`
+    SELECT p.name,s.staffname,r.guesses,r.wins FROM daily_practice r JOIN players p ON p.id=r.player
+    LEFT JOIN daily_staff s ON s.day=r.day AND s.player=r.player
+    WHERE r.day=? ORDER BY r.guesses DESC,r.player
+  `);
   const winners = db.prepare(`
-    SELECT p.name,f.guesses,f.finished FROM finishes f JOIN players p ON p.id=f.player
+    SELECT p.name,s.staffname,f.guesses,f.finished FROM finishes f JOIN players p ON p.id=f.player
+    LEFT JOIN daily_staff s ON s.day=f.day AND s.player=f.player
     WHERE f.day=? ORDER BY f.guesses,f.finished,f.id
   `);
   const remaining = db.prepare(`
-    SELECT p.name,count(*) AS guesses FROM attempts a JOIN players p ON p.id=a.player
+    SELECT p.name,s.staffname,count(*) AS guesses FROM attempts a JOIN players p ON p.id=a.player
+    LEFT JOIN daily_staff s ON s.day=a.day AND s.player=a.player
     WHERE a.day=? GROUP BY a.player ORDER BY guesses DESC,a.player
   `);
 
   function snapshot(nowMs = Date.now()) {
     const date = dayAt(nowMs);
+    purgeStaff(date);
+    if (accounts) return accounts.snapshot(nowMs);
     const dates = Array.from({ length: 30 }, (_, i) => dayAt(nowMs - (29 - i) * dayMs));
     const { profiles, firstWin } = counts.get();
     const daily = new Map(activity.all({ $start: dates[0], $end: date }).map(row => [row.day, row]));
@@ -89,22 +158,41 @@ export function openMetrics(db, startedAt = Date.now()) {
         practiceWins: day >= practiceDay ? r?.wins ?? 0 : null
       };
     });
-    const participants = winners.all(date).map(({ name, guesses, finished }, index) => ({
-      name, guesses, finishedAt: new Date(finished).toISOString(), rank: index + 1
+    const participants = winners.all(date).map(({ name, staffname, guesses, finished }, index) => ({
+      name, staffname, guesses, finishedAt: new Date(finished).toISOString(), rank: index + 1
     }));
-    for (const { name, guesses } of remaining.all(date)) {
-      participants.push({ name, guesses, finishedAt: null, rank: null });
+    for (const { name, staffname, guesses } of remaining.all(date)) {
+      participants.push({ name, staffname, guesses, finishedAt: null, rank: null });
     }
     return {
       date, generatedAt: new Date(nowMs).toISOString(), practiceSince: new Date(started).toISOString(),
-      profileCount: profiles, days, participants
+      profileCount: profiles, days, participants,
+      practiceParticipants: practiceRows.all(date).map(row => ({ ...row }))
     };
   }
 
   return {
     snapshot,
-    recordPractice(timestampMs, exact) {
-      record.run(dayAt(timestampMs), exact === true ? 1 : 0);
+    enableAccounts,
+    captureStaff,
+    purgeStaff,
+    recordPractice(timestampMs, exact, playerId) {
+      const day = dayAt(timestampMs);
+      purgeStaff(day);
+      const hit = exact === true ? 1 : 0;
+      if (day !== staffDay || !Number.isSafeInteger(playerId)) {
+        record.run(day, hit);
+        return;
+      }
+      db.exec("SAVEPOINT practice_request");
+      try {
+        record.run(day, hit);
+        recordPlayer.run(day, hit, playerId);
+        db.exec("RELEASE practice_request");
+      } catch (error) {
+        db.exec("ROLLBACK TO practice_request; RELEASE practice_request");
+        throw error;
+      }
     }
   };
 }
