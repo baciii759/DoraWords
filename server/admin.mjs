@@ -53,7 +53,11 @@ export function createAdmin({
       if (asset) {
         return send(200, readFileSync(new URL("../admin/" + asset.file, import.meta.url)), asset.type);
       }
-      return send(200, JSON.stringify(snapshot(now())), "application/json");
+      const dates = new URL(req.url, "http://localhost").searchParams.getAll("date");
+      if (dates.length > 1) return send(400, "Invalid date");
+      const report = snapshot(now(), dates[0]);
+      if (!report) return send(400, "Invalid date");
+      return send(200, JSON.stringify(report), "application/json");
     } catch {
       return send(503, "Service unavailable");
     }

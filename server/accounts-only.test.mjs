@@ -114,3 +114,65 @@ test("ranks and metrics use the same verified accounts, including one-shot wins,
   assert.equal(check.prepare("SELECT count(*) n FROM account_day_totals").get().n,1);
   check.close();
 });
+
+test("owner selects a Beijing day without changing live gameplay or exposing archived logins",async t=>{
+  const {start,req,overview,tomorrow,dbPath}=await setup(t);
+  await start();
+  for (const [user,word] of [["winner","雪山"],["pending","山"]]) {
+    await req("/api/score",user,{mode:"daily",date,word});
+  }
+  const {roundId}=await req("/api/practice","randomplayer",{action:"new"});
+  await req("/api/score","randomplayer",{mode:"practice",roundId,word:"二"});
+  const initial=await overview();
+  const path="/api/admin/overview?date="+date;
+  tomorrow();
+  await start();
+  await req(path,"winner",null,403);
+  const past=await req(path,"boardowner");
+  assert.equal(past.date,dayAt(clock+86400000));
+  assert.equal(past.selectedDate,date);
+  assert.deepEqual(past.days.at(-2),initial.days.at(-1));
+  for(const key of ["participants","practiceParticipants"]) {
+    assert.deepEqual(past[key],initial[key].map(({staffname,...row})=>row));
+  }
+  assert.doesNotMatch(JSON.stringify(past),/staffname|winner|pending|randomplayer|browser_key|fingerprint/);
+  assert.deepEqual((await overview()).participants,[]);
+  for(const bad of ["2026-12-32","2026-12-01","2027-01-01","",date+"&date="+date]) {
+    await req("/api/admin/overview?date="+bad,"boardowner",null,400);
+  }
+  for(let i=0;i<28;i++) tomorrow();
+  assert.deepEqual((await req(path,"boardowner")).participants,past.participants);
+  tomorrow();
+  await overview();
+  await req(path,"boardowner",null,400);
+  const db=new DatabaseSync(dbPath,{readOnly:true});
+  assert.equal(db.prepare("SELECT count(*) n FROM admin_day_details").get().n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM account_day_totals").get().n,1);
+  db.close();
+});
+
+test("pre-upgrade totals keep only reproducible winners and never substitute today's rows", async t=>{
+  const {start,req,tomorrow,dbPath,overview}=await setup(t);
+  await start();
+  for(const [user,word] of [["verified","雪山"],["other","雪"]]){
+    await req("/api/score",user,{mode:"daily",date,word});
+  }
+  const {roundId}=await req("/api/practice","other",{action:"new"});
+  await req("/api/score","other",{mode:"practice",roundId,word:"山"});
+  tomorrow();
+  await overview();
+  const db=new DatabaseSync(dbPath);
+  t.after(()=>db.close());
+  db.exec("DELETE FROM admin_day_details");
+  const history=()=>req("/api/admin/overview?date="+date,"boardowner");
+  const old=await history();
+  assert.equal(old.days.at(-2).players,2);
+  assert.equal(old.participants.length,1);
+  assert.equal(old.participants[0].rank,1);
+  assert.equal(old.dailyComplete,false);
+  assert.equal(old.practiceComplete,false);
+  assert.deepEqual(old.practiceParticipants,[]);
+  assert.doesNotMatch(JSON.stringify(old),/verified|staffname/);
+  db.exec("UPDATE account_day_totals SET finished=0");
+  assert.deepEqual((await history()).participants,[]);
+});
