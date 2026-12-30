@@ -380,3 +380,29 @@ test("HTTP achievement API isolates players, persists unlocks and never exposes 
   rows.close();
   assert.ok(!dumped.includes("春天"));
 });
+
+test("historical participation spans all dates, combines modes only on the same day and survives reopening", () => {
+  const {db, person} = memory();
+  const alice = person("alice"), bob = person("bob");
+  for (let i = 0; i < 30; i++) {
+    const date = new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10);
+    db.prepare("INSERT INTO daily_practice VALUES(?,?,4,?)").run(date, alice, Number(i === 0));
+  }
+  db.exec(`INSERT INTO finishes VALUES(1,'2026-01-01',${alice},5,123),
+    (2,'2026-01-02',${bob},2,124);
+    INSERT INTO daily_practice VALUES('2026-01-01',${bob},1,1);
+    INSERT INTO players VALUES(3,'carol','Carol');
+    INSERT INTO attempts VALUES('2026-01-01',3,'fingerprint')`);
+  for (let i = 0; i < 2; i++) {
+    const a = openAchievements(db, () => NOON);
+    const has = (key, id) => a.view(key).items.some(item => item.id === id && item.unlocked);
+    assert.ok(has("alice", "thirty-days"));
+    assert.ok(has("alice", "double-line"));
+    assert.ok(has("alice", "weekend-player"));
+    assert.ok(!has("bob", "double-line"));
+    assert.ok(has("carol", "daily-first"));
+    assert.equal(a.view("alice").summary.unseen, 0);
+    assert.equal(db.prepare("SELECT total_guesses FROM achievement_profiles WHERE player=?").get(alice).total_guesses, 125);
+  }
+  db.close();
+});

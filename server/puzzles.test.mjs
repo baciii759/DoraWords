@@ -38,7 +38,7 @@ test("legacy practice can be resumed once, retaining the same word and no extra 
   const app = createApp(async ({word,targetId})=>{
     seen = data.lexicon[targetId].w;
     return {score: seen === word ? 100 : 20, exact: seen === word};
-  });
+  }, { now: () => Date.parse("2026-12-29T12:00:00+08:00") });
   app.listen(0,"127.0.0.1");
   await once(app,"listening");
   t.after(()=>app.close());

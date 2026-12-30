@@ -126,6 +126,13 @@ function iso(value) {
   return new Date(value).toISOString();
 }
 
+export function cumulativeAwards(total, wins, days) {
+  return [
+    ["novice", total], ["tempered", total], ["ten-thousand", total],
+    ["ten-wins", wins], ["hundred-wins", wins], ["thirty-days", days]
+  ].filter(([id, value]) => value >= byId.get(id).goal).map(([id]) => id);
+}
+
 export function openAchievements(db, clock = Date.now) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS achievement_secret (
@@ -220,18 +227,10 @@ export function openAchievements(db, clock = Date.now) {
   }
 
   function emitCumulative(player, profile, timestamp, unlocked) {
-    const add = (condition, id) => {
-      if (condition) {
-        const item = unlock(player, id, timestamp);
-        if (item) unlocked.push(item);
-      }
-    };
-    add(profile.total_guesses >= 100, "novice");
-    add(profile.total_guesses >= 1000, "tempered");
-    add(profile.total_guesses >= 10000, "ten-thousand");
-    add(profile.practice_wins >= 10, "ten-wins");
-    add(profile.practice_wins >= 100, "hundred-wins");
-    add(activeDays(player) >= 30, "thirty-days");
+    for (const id of cumulativeAwards(profile.total_guesses, profile.practice_wins, activeDays(player))) {
+      const item = unlock(player, id, timestamp);
+      if (item) unlocked.push(item);
+    }
   }
 
   function emitCommon(player, word, timestamp, day, unlocked) {
@@ -478,7 +477,7 @@ export function openAchievements(db, clock = Date.now) {
         coalesce((SELECT sum(wins) FROM daily_practice WHERE player=p.id),0) AS practice_wins,
         (SELECT count(*) FROM finishes WHERE player=p.id) AS daily_wins,
         (SELECT max(finished) FROM finishes WHERE player=p.id) AS last_finish
-      FROM players p
+      FROM players p WHERE NOT EXISTS (SELECT 1 FROM achievement_profiles WHERE player=p.id)
     `).all();
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -504,31 +503,25 @@ export function openAchievements(db, clock = Date.now) {
           db.prepare(`UPDATE achievement_profiles SET daily_streak=?,last_daily_win_day=?
             WHERE player=?`).run(current, previous, row.id);
         }
-        for (const day of db.prepare("SELECT DISTINCT day FROM attempts WHERE player=?").all(row.id)) {
-          db.prepare(`INSERT INTO achievement_days(player,day,participated) VALUES(?,?,1)
-            ON CONFLICT(player,day) DO UPDATE SET participated=1`).run(row.id, day.day);
+        const attempts = db.prepare("SELECT DISTINCT day FROM attempts WHERE player=?").all(row.id);
+        for (const {day} of attempts) queries.day.run(row.id, day);
+        for (const {day, wins} of db.prepare(
+          "SELECT day,wins FROM daily_practice WHERE player=? AND guesses>0"
+        ).all(row.id)) {
+          queries.day.run(row.id, day);
+          if (wins > 0) queries.practiceWinDay.run(row.id, day);
         }
         const at = row.last_finish ?? clock();
-        const backfillUnlock = id => {
-          const item = byId.get(id);
-          if (item) queries.unlock.run(row.id, id, at, 1);
-        };
-        if (finishes.length) {
-          backfillUnlock("daily-first");
-          backfillUnlock("daily-win");
-          if (longest >= 3) backfillUnlock("daily-three");
-          if (longest >= 7) backfillUnlock("daily-seven");
-        }
-        const total = rows.find(item => item.id === row.id).total;
-        const wins = rows.find(item => item.id === row.id).practice_wins;
-        const days = db.prepare("SELECT count(*) AS count FROM achievement_days WHERE player=?")
-          .get(row.id).count;
-        if (total >= 100) backfillUnlock("novice");
-        if (total >= 1000) backfillUnlock("tempered");
-        if (total >= 10000) backfillUnlock("ten-thousand");
-        if (wins >= 10) backfillUnlock("ten-wins");
-        if (wins >= 100) backfillUnlock("hundred-wins");
-        if (days >= 30) backfillUnlock("thirty-days");
+        const grant = id => queries.unlock.run(row.id, id, at, 1);
+        if (attempts.length || finishes.length) grant("daily-first");
+        if (finishes.length) grant("daily-win");
+        if (longest >= 3) grant("daily-three");
+        if (longest >= 7) grant("daily-seven");
+        const days = db.prepare("SELECT day,practice_win,daily_win FROM achievement_days WHERE player=?")
+          .all(row.id);
+        if (days.some(d => d.practice_win && d.daily_win)) grant("double-line");
+        if (days.some(d => [0, 6].includes(new Date(d.day).getUTCDay()))) grant("weekend-player");
+        for (const id of cumulativeAwards(row.total, row.practice_wins, days.length)) grant(id);
       }
       db.exec("COMMIT");
     } catch (error) {
