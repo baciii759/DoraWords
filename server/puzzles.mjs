@@ -151,6 +151,14 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({}), hoo
     return { targetId, version: row.version };
   }
 
+  function roomWord(day, excluded = []) {
+    const daily = (getDaily.get(day) ?? write(() => ensureDaily(day, rollout()))).word;
+    const banned = new Set([daily, ...excluded]);
+    const choices = pool.filter(entry => !banned.has(entry.w));
+    const fallback = choices.length ? choices : pool.filter(entry => !excluded.includes(entry.w));
+    return choose(fallback).w;
+  }
+
   function roundForScore(key, id) {
     const row = getRound.get(key);
     if (!row || row.complete || row.round_id !== id) return;
@@ -182,6 +190,7 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({}), hoo
     upgradeDay: pickDaily || !upgradeDay ? upgradeDay : db.prepare("SELECT day FROM puzzle_upgrade WHERE id=1").get()?.day,
     daily: day => dailyForScore(day).targetId,
     dailyForScore,
+    roomWord,
     roundForScore,
     practice: (key, action, day, timestamp) => write(() => practice(key, action, day, timestamp)),
     migrate(key, sealed, timestamp) {

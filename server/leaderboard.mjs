@@ -6,6 +6,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { openPuzzles } from "./puzzles.mjs";
 import { openAchievements } from "./achievements.mjs";
+import { openRooms } from "./rooms.mjs";
 
 const dayMs = 86400000;
 export function dayAt(time) {
@@ -103,6 +104,12 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
     return row;
   }
 
+  const rooms = openRooms(db, {
+    now: clock,
+    player,
+    chooseWord: excluded => puzzles.roomWord(dayAt(clock()), excluded)
+  });
+
   function list(day, current) {
     const entries = ranked.all(day).map((row, index) => ({
       rank: index + 1, name: row.name, guesses: row.guesses,
@@ -149,6 +156,7 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
   return {
     ...metrics,
     puzzles,
+    rooms,
     staffKey,
     playerId: key => player(key).id,
     pendingCount: (day, key) => pending.get(day, key).guesses,

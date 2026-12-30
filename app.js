@@ -45,6 +45,8 @@
     leaderboardButton: $("#leaderboardButton"),
     achievementsModal: $("#achievementsModal"),
     achievementsButton: $("#achievementsButton"),
+    roomModal: $("#roomModal"),
+    roomButton: $("#roomButton"),
     latestWord: $("#latestWord"),
     latestScore: $("#latestScore"),
     latestLabel: $("#latestLabel"),
@@ -1287,9 +1289,15 @@
     window.Achievements.load();
   }
 
+  function openRoomModal(code, invite) {
+    ensureTodaySession();
+    openModal(dom.roomModal);
+    window.RoomRace?.open(code, invite);
+  }
+
   /* Modal management */
   function getOpenModal() {
-    return [dom.resultModal, dom.statsModal, dom.achievementsModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal]
+    return [dom.resultModal, dom.statsModal, dom.achievementsModal, dom.roomModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal]
       .find((layer) => !layer.hidden) || null;
   }
 
@@ -1304,9 +1312,40 @@
     });
   }
 
+  function showReleaseVersion(version) {
+    const modal = dom.updatesModal;
+    if (!modal) return;
+    const tabs = $$("[data-release-version]", modal);
+    const panels = $$("[data-release-panel]", modal);
+    if (!tabs.length || !panels.length) return;
+    const selected = tabs.find((tab) => tab.dataset.releaseVersion === version) || tabs[0];
+    const value = selected.dataset.releaseVersion;
+    tabs.forEach((tab) => {
+      const active = tab === selected;
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+      tab.tabIndex = active ? 0 : -1;
+    });
+    panels.forEach((panel) => {
+      const active = panel.dataset.releasePanel === value;
+      panel.hidden = !active;
+      panel.classList.toggle("is-active", active);
+    });
+    const activePanel = panels.find((panel) => !panel.hidden);
+    const heading = activePanel ? $("h2[id]", activePanel) : null;
+    const dialog = $(".release-modal", modal);
+    if (dialog && heading) dialog.setAttribute("aria-labelledby", heading.id);
+  }
+
+  function openUpdatesModal() {
+    showReleaseVersion();
+    openModal(dom.updatesModal);
+  }
+
   function closeModal(layer) {
     if (!layer || layer.hidden) return;
     if (layer === dom.leaderboardModal) window.DailyBoard.stop();
+    if (layer === dom.roomModal) window.RoomRace?.stop();
     layer.hidden = true;
     if (!getOpenModal()) {
       document.body.classList.remove("is-modal-open");
@@ -1320,7 +1359,8 @@
 
   function closeAllModals(silent) {
     window.DailyBoard.stop();
-    [dom.resultModal, dom.statsModal, dom.achievementsModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal].forEach((layer) => {
+    window.RoomRace?.stop();
+    [dom.resultModal, dom.statsModal, dom.achievementsModal, dom.roomModal, dom.helpModal, dom.leaderboardModal, dom.updatesModal].forEach((layer) => {
       if (layer) layer.hidden = true;
     });
     document.body.classList.remove("is-modal-open");
@@ -1463,9 +1503,28 @@
 
   dom.leaderboardButton.addEventListener("click", openBoard);
   dom.achievementsButton.addEventListener("click", openAchievements);
-  dom.updatesButton.addEventListener("click", () => openModal(dom.updatesModal));
+  dom.roomButton.addEventListener("click", () => openRoomModal());
+  dom.updatesButton.addEventListener("click", openUpdatesModal);
   dom.helpButton.addEventListener("click", openHelpModal);
   dom.statsButton.addEventListener("click", openStatsModal);
+  const releaseTabs = $$("[data-release-version]", dom.updatesModal);
+  releaseTabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => showReleaseVersion(tab.dataset.releaseVersion));
+    tab.addEventListener("keydown", (event) => {
+      const forward = event.key === "ArrowDown" || event.key === "ArrowRight";
+      const backward = event.key === "ArrowUp" || event.key === "ArrowLeft";
+      if (!forward && !backward && event.key !== "Home" && event.key !== "End") return;
+      event.preventDefault();
+      let nextIndex = index;
+      if (forward) nextIndex = (index + 1) % releaseTabs.length;
+      else if (backward) nextIndex = (index - 1 + releaseTabs.length) % releaseTabs.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else nextIndex = releaseTabs.length - 1;
+      const nextTab = releaseTabs[nextIndex];
+      showReleaseVersion(nextTab.dataset.releaseVersion);
+      nextTab.focus();
+    });
+  });
 
   dom.brandLink.addEventListener("click", (event) => {
     event.preventDefault();
@@ -1620,6 +1679,12 @@
   window.Achievements?.refreshBadge?.();
   dom.modeSwitch.hidden = false;
   dom.mainContent.hidden = false;
-  if (window.location?.hash === "#updates") openModal(dom.updatesModal);
+  if (window.location?.hash === "#updates") openUpdatesModal();
+  try {
+    const roomInvite = new URLSearchParams(window.location?.search || "");
+    if (roomInvite.get("room")) openRoomModal(roomInvite.get("room"), roomInvite.get("invite") || "");
+  } catch {
+    // Older embedded shells may not provide URLSearchParams.
+  }
 
 })();
