@@ -17,6 +17,7 @@ for (const [name, type] of Object.entries({
   "leaderboard.js": "text/javascript",
   "achievement-icons.js": "text/javascript",
   "achievements.js": "text/javascript",
+  "room.js": "text/javascript",
   "THIRD_PARTY_NOTICES.md": "text/plain"
 })) {
   assets.set("/" + name, { type, body: readFileSync(new URL("../" + name, import.meta.url)) });
@@ -89,6 +90,37 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify(payload));
     };
+    const roomErrorStatus = error => ({
+      invalid_code: 400,
+      invalid_visibility: 400,
+      invalid_mode: 400,
+      invalid_password: 400,
+      password_required: 403,
+      wrong_password: 403,
+      invalid_invite: 403,
+      not_host: 403,
+      not_in_room: 403,
+      room_not_found: 404,
+      room_full: 409,
+      room_started: 409,
+      room_closed: 409,
+      room_busy: 409,
+      room_waiting: 409,
+      room_finished: 409,
+      room_not_finished: 409,
+      room_needs_players: 409,
+      round_changed: 409,
+      room_unavailable: 503
+    })[error] || 503;
+    const replyRoom = result => {
+      if (result.error) {
+        return reply(roomErrorStatus(result.error), {
+          error: result.error,
+          ...(result.room ? { room: result.room } : {})
+        });
+      }
+      return reply(200, result.left ? { ok: true } : result.room);
+    };
 
     // Even GETs like the leaderboard can create a profile. Gate every game
     // API before lookup, rate limiting, inference or any per-request write.
@@ -114,6 +146,22 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
           return reply(200, board.achievements.view(playerKey(req, res)));
         } catch {
           return reply(503, { error: "achievements_unavailable" });
+        }
+      }
+      if (path === "/api/rooms") {
+        try {
+          return reply(200, board.rooms.list());
+        } catch {
+          return reply(503, { error: "room_unavailable" });
+        }
+      }
+      const roomView = /^\/api\/rooms\/([A-Za-z0-9]{6})$/.exec(path);
+      if (roomView) {
+        try {
+          const result = board.rooms.view(roomView[1], playerKey(req, res));
+          return result.error ? replyRoom(result) : reply(200, result.room);
+        } catch {
+          return reply(503, { error: "room_unavailable" });
         }
       }
       if (path === "/api/daily" || path === "/api/leaderboard") {
@@ -155,7 +203,8 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       }
     }
 
-    if (!["/api/score", "/api/profile", "/api/practice", "/api/achievements/read"].includes(path)) {
+    const roomAction = /^\/api\/rooms(?:\/([A-Za-z0-9]{6})\/(join|start|guess|rematch|leave))?$/.exec(path);
+    if (!roomAction && !["/api/score", "/api/profile", "/api/practice", "/api/achievements/read"].includes(path)) {
       return reply(404, { error: "not_found" });
     }
     if (req.method !== "POST") {
@@ -220,14 +269,16 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       return reply(400, { error: "invalid_guess" });
     }
     const daily = guess.mode === "daily";
-    if (path === "/api/practice") {
-      if (!["resume", "new", "migrate"].includes(guess.action)) return reply(400, { error: "invalid_action" });
-    } else {
-      if (!isWord(guess.word) || (!daily && !legacy && guess.mode !== "practice")) {
-        return reply(400, { error: "invalid_guess" });
-      }
-      if (daily && (guess.date !== day || (legacy && day !== board.puzzles.upgradeDay))) {
-        return reply(409, { error: "day_changed", date: day });
+    if (!roomAction) {
+      if (path === "/api/practice") {
+        if (!["resume", "new", "migrate"].includes(guess.action)) return reply(400, { error: "invalid_action" });
+      } else {
+        if (!isWord(guess.word) || (!daily && !legacy && guess.mode !== "practice")) {
+          return reply(400, { error: "invalid_guess" });
+        }
+        if (daily && (guess.date !== day || (legacy && day !== board.puzzles.upgradeDay))) {
+          return reply(409, { error: "day_changed", date: day });
+        }
       }
     }
     try {
@@ -235,6 +286,40 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       if (!allow(key, now())) {
         res.setHeader("Retry-After", "1");
         return reply(429, { error: "too_fast" });
+      }
+      if (roomAction) {
+        const code = roomAction[1];
+        const action = roomAction[2];
+        if (!action) {
+          return replyRoom(board.rooms.create(key, {
+            visibility: guess?.visibility,
+            mode: guess?.mode,
+            password: guess?.password
+          }));
+        }
+        if (action === "join") {
+          return replyRoom(board.rooms.join(code, key, {
+            password: guess?.password,
+            invite: guess?.invite
+          }));
+        }
+        if (action === "start") return replyRoom(board.rooms.start(code, key));
+        if (action === "rematch") return replyRoom(board.rooms.rematch(code, key));
+        if (action === "leave") return replyRoom(board.rooms.leave(code, key));
+        if (!isWord(guess?.word) || !Number.isInteger(guess?.roundNo)) {
+          return reply(400, { error: "invalid_guess" });
+        }
+        if (typeof legacyScore !== "function") return reply(503, { error: "scoring_unavailable" });
+        const context = board.rooms.contextForGuess(code, key, guess.roundNo);
+        if (context.error) return replyRoom(context);
+        const scored = await legacyScore({ word: guess.word, targetId: context.targetId });
+        if (!Number.isFinite(scored?.score) || typeof scored.exact !== "boolean") {
+          return reply(503, { error: "scoring_unavailable" });
+        }
+        const result = board.rooms.commitGuess(
+          code, key, context.roundNo, guess.word, scored.score, scored.exact, now()
+        );
+        return result.error ? replyRoom(result) : reply(200, result);
       }
       if (path === "/api/practice") {
         const roundId = guess.action === "migrate"
