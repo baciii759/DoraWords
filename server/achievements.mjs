@@ -1,5 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
 
+export const NEVER_GIVE_UP_MIN = 101;
+export const qualifiesNeverGiveUp = guesses =>
+  Number.isSafeInteger(guesses) && guesses >= NEVER_GIVE_UP_MIN;
+
 export const ACHIEVEMENT_SERIES = Object.freeze([
   { id: "beginnings", title: "词海初航", subtitle: "从第一次留下名字开始" },
   { id: "persistence", title: "长期主义", subtitle: "时间会记住每一次认真" },
@@ -43,7 +47,7 @@ export const ACHIEVEMENTS = Object.freeze([
   },
   {
     id: "never-give-up", series: "precision", title: "百折不挠",
-    description: "单局使用超过 100 次猜测后最终命中。", rarity: "advanced", points: 20, icon: "mountain-flag", goal: 1
+    description: `单局使用超过 ${NEVER_GIVE_UP_MIN - 1} 次猜测后最终命中。`, rarity: "advanced", points: 20, icon: "mountain-flag", goal: 1
   },
   {
     id: "three-step", series: "precision", title: "三步之内",
@@ -162,6 +166,10 @@ export function openAchievements(db, clock = Date.now) {
       PRIMARY KEY(player,round_id,fingerprint),
       FOREIGN KEY(player) REFERENCES players(id) ON DELETE CASCADE
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS achievement_long_wins (
+      player INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
+      guesses INTEGER NOT NULL, finished INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS player_achievements (
       player INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
       achievement TEXT NOT NULL,
@@ -180,6 +188,8 @@ export function openAchievements(db, clock = Date.now) {
     profile: db.prepare("SELECT * FROM achievement_profiles WHERE player=?"),
     ensureProfile: db.prepare("INSERT OR IGNORE INTO achievement_profiles(player) VALUES(?)"),
     player: db.prepare("SELECT id FROM players WHERE browser_key=?"),
+    longWin: db.prepare(`INSERT INTO achievement_long_wins(player,guesses,finished)
+      VALUES(?,?,?) ON CONFLICT(player) DO NOTHING`),
     unlock: db.prepare(`INSERT OR IGNORE INTO player_achievements
       (player,achievement,unlocked_at,seen) VALUES(?,?,?,?)`),
     day: db.prepare(`INSERT INTO achievement_days(player,day,participated) VALUES(?,?,1)
@@ -322,7 +332,11 @@ export function openAchievements(db, clock = Date.now) {
       };
       add(count <= 10, "ten-step");
       add(count <= 3, "three-step");
-      add(count > 100, "never-give-up");
+      if (qualifiesNeverGiveUp(count)) {
+        // Also record the first verifiable win for holders of the legacy badge.
+        queries.longWin.run(player, count, timestamp);
+        add(true, "never-give-up");
+      }
       add(profile.quick_win_streak >= 3, "triple-streak");
       add(count === 1, "one-shot");
       add(lowStart, "low-return");
