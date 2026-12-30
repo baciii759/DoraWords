@@ -2,10 +2,11 @@
 // Only the missing practice and unfinished daily counters are additive.
 // Never replay a finish, an anonymous total, or an already imported day.
 import { createHmac } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { ACHIEVEMENTS, cumulativeAwards } from "../server/achievements.mjs";
+import { auditNeverGiveUp } from "./audit-never-give-up.mjs";
 import { validLogin } from "../server/identity.mjs";
 
 export function restoreAchievements(source, initial, target, day, apply = false) {
@@ -35,9 +36,12 @@ export function restoreAchievements(source, initial, target, day, apply = false)
         base.prepare("SELECT 1 FROM achievement_days WHERE day=? AND (practice_win OR NOT daily_win)").get(day)) {
       throw Error("Expected a missing pre-launch date");
     }
+    // Aggregate counters cannot prove a long win. Report existing evidence
+    // separately without granting or revoking this badge during a day import.
+    const neverGiveUp = auditNeverGiveUp(db);
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='achievement_imports'").get() &&
         db.prepare("SELECT 1 FROM achievement_imports WHERE day=?").get(day)) {
-      return { day, alreadyImported: true };
+      return { day, alreadyImported: true, neverGiveUp };
     }
     const rows = input.prepare(`SELECT s.staffname,p.browser_key,r.guesses,r.wins,
       (SELECT count(*) FROM attempts t WHERE t.day=s.day AND t.player=s.player) AS pending
@@ -53,7 +57,7 @@ export function restoreAchievements(source, initial, target, day, apply = false)
       WHERE p.browser_key=$key`);
     const original = lookup(base), current = lookup(db);
     const has = db.prepare("SELECT 1 FROM player_achievements WHERE player=? AND achievement=?");
-    const result = { day, applied: apply, players: 0, practice: 0, wins: 0, unfinished: 0,
+    const result = { day, neverGiveUp, applied: apply, players: 0, practice: 0, wins: 0, unfinished: 0,
       addedDays: 0, recipients: 0, badges: {}, points: 0, unverifiedLabels: 0 };
     const now = Date.now();
     for (const row of rows) {
@@ -118,7 +122,7 @@ export function restoreAchievements(source, initial, target, day, apply = false)
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [source, initial, target, day, flag, ...extra] = process.argv.slice(2);
   if (!day || (flag !== undefined && flag !== "--apply") || extra.length) {
     throw Error("Usage: node scripts/restore-achievements.mjs BACKUP INITIAL TARGET YYYY-MM-DD [--apply]");

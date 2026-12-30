@@ -33,33 +33,34 @@ test("pre-launch recovery uses verified identities and preserves later activity 
   db.exec(`DELETE FROM attempts;
     DELETE FROM daily_practice;
     INSERT INTO finishes VALUES(1,'2026-01-05',1,3,123);
-    INSERT INTO daily_practice VALUES('2026-03-15',1,91,9);
+    INSERT INTO daily_practice VALUES('2026-03-15',1,92,9);
     UPDATE players SET name='changed' WHERE id=1;`);
   openAchievements(db);
   db.close();
   await copyFile(base, target);
   db = new DatabaseSync(target);
-  db.exec("UPDATE achievement_profiles SET total_guesses=95 WHERE player=1");
+  db.exec("UPDATE achievement_profiles SET total_guesses=96 WHERE player=1");
   db.exec("UPDATE player_achievements SET seen=0 WHERE player=1 AND achievement='daily-win'");
   db.close();
   const run = apply => restoreAchievements(source, base, target, day, apply);
   assert.throws(() => restoreAchievements(source, base, target, "2026-03-15", true), /pre-launch/);
   const plan = run(false);
-  assert.deepEqual(plan, { day, applied:false, players:2, practice:10, wins:2, unfinished:1, addedDays:1,
+  const neverGiveUp = { minimum: 101, awarded: 0, verified: 0, unverified: 0, belowMinimum: 0, missingAward: 0 };
+  assert.deepEqual(plan, { day, neverGiveUp, applied:false, players:2, practice:10, wins:2, unfinished:1, addedDays:1,
     recipients:2, badges:{"novice":1,"ten-wins":1,"double-line":1,"daily-first":1}, points:50, unverifiedLabels:1 });
   db = new DatabaseSync(target);
-  assert.equal(db.prepare("SELECT sum(total_guesses) n FROM achievement_profiles").get().n, 95);
+  assert.equal(db.prepare("SELECT sum(total_guesses) n FROM achievement_profiles").get().n, 96);
   db.exec("CREATE TRIGGER fail BEFORE UPDATE ON achievement_profiles WHEN NEW.player=2 BEGIN SELECT RAISE(ABORT,'stop'); END");
   assert.throws(() => run(true), /stop/);
-  assert.equal(db.prepare("SELECT sum(total_guesses) n FROM achievement_profiles").get().n, 95);
+  assert.equal(db.prepare("SELECT sum(total_guesses) n FROM achievement_profiles").get().n, 96);
   db.exec("DROP TRIGGER fail");
   assert.deepEqual(run(true), {...plan, applied:true});
-  assert.deepEqual(run(true), {day, alreadyImported:true});
+  assert.deepEqual(run(true), {day, alreadyImported:true, neverGiveUp});
   const a = openAchievements(db);
   assert.equal(a.view(key("alice")).summary.unseen, 1);
   assert.equal(a.view(key("bob")).summary.unlocked, 1);
   assert.equal(a.view(key("carol")).summary.unlocked, 0);
   assert.deepEqual(db.prepare("SELECT total_guesses FROM achievement_profiles ORDER BY player").all()
-    .map(r => r.total_guesses), [100, 6, 0]);
+    .map(r => r.total_guesses), [101, 6, 0]);
   db.close();
 });
