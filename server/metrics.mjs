@@ -16,6 +16,10 @@ export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
     CREATE TABLE IF NOT EXISTS archived_attempts (
       day TEXT PRIMARY KEY, players INTEGER NOT NULL, guesses INTEGER NOT NULL
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS admin_day_details (
+      day TEXT NOT NULL, accounts_only INTEGER NOT NULL, rows_json TEXT NOT NULL,
+      PRIMARY KEY(day, accounts_only)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS daily_staff (
       day TEXT NOT NULL, player INTEGER NOT NULL REFERENCES players(id),
       staffname TEXT, PRIMARY KEY(day,player)
@@ -65,13 +69,37 @@ export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
     ON CONFLICT(day,player) DO UPDATE SET staffname=NULL
     WHERE daily_staff.staffname IS NOT NULL AND daily_staff.staffname <> excluded.staffname
   `);
+  // Archive only display fields. Never persist the gateway login, player key or guesses themselves.
+  const save = db.prepare("INSERT OR IGNORE INTO admin_day_details VALUES (?,?,?)");
+  const read = db.prepare("SELECT rows_json FROM admin_day_details WHERE day=? AND accounts_only=?");
+  // Archive every pending day, even after downtime longer than the dashboard window.
+  const guestDays = db.prepare(`
+    SELECT pending.day FROM (
+      SELECT day FROM attempts WHERE day < $end
+      UNION SELECT day FROM daily_practice WHERE day < $end
+      UNION SELECT day FROM daily_staff WHERE day < $end
+    ) AS pending
+    WHERE NOT EXISTS (
+      SELECT 1 FROM admin_day_details WHERE day=pending.day AND accounts_only=0
+    )
+  `);
+  function saveDetails(date, { participants, practiceParticipants }) {
+    save.run(date, Number(accountsOnly), JSON.stringify({
+      participants: participants.map(({name, guesses, finishedAt, rank}) => ({name, guesses, finishedAt, rank})),
+      practiceParticipants: practiceParticipants.map(({name, guesses, wins}) => ({name, guesses, wins}))
+    }));
+  }
+
   let accounts;
   let staffDay = "";
   function purgeStaff(day) {
     if (day <= staffDay) return;
     db.exec("SAVEPOINT day_rollover");
     try {
-      accounts?.archiveBefore(day);
+      if (accounts) accounts.archiveBefore(day, saveDetails);
+      else {
+        for (const row of guestDays.all({end:day})) saveDetails(row.day, details(row.day));
+      }
       clearStaff.run(day);
       clearPractice.run(day);
       db.exec("RELEASE day_rollover");
@@ -81,7 +109,7 @@ export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
       throw error;
     }
   }
-  if (!accountsOnly) purgeStaff(dayAt(startedAt));
+
   function enableAccounts(staffKey) {
     accounts = accountReport(db, staffKey, started);
     purgeStaff(dayAt(startedAt));
@@ -137,7 +165,18 @@ export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
     WHERE a.day=? GROUP BY a.player ORDER BY guesses DESC,a.player
   `);
 
-  function snapshot(nowMs = Date.now()) {
+  function details(date) {
+    const participants = winners.all(date).map(({ name, staffname, guesses, finished }, index) => ({
+      name, staffname, guesses, finishedAt: new Date(finished).toISOString(), rank: index + 1
+    }));
+    for (const { name, staffname, guesses } of remaining.all(date)) {
+      participants.push({ name, staffname, guesses, finishedAt: null, rank: null });
+    }
+    return {participants, practiceParticipants: practiceRows.all(date).map(row => ({ ...row }))};
+  }
+  if (!accountsOnly) purgeStaff(dayAt(startedAt));
+
+  function overview(nowMs) {
     const date = dayAt(nowMs);
     purgeStaff(date);
     if (accounts) return accounts.snapshot(nowMs);
@@ -158,16 +197,37 @@ export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
         practiceWins: day >= practiceDay ? r?.wins ?? 0 : null
       };
     });
-    const participants = winners.all(date).map(({ name, staffname, guesses, finished }, index) => ({
-      name, staffname, guesses, finishedAt: new Date(finished).toISOString(), rank: index + 1
-    }));
-    for (const { name, staffname, guesses } of remaining.all(date)) {
-      participants.push({ name, staffname, guesses, finishedAt: null, rank: null });
-    }
     return {
       date, generatedAt: new Date(nowMs).toISOString(), practiceSince: new Date(started).toISOString(),
-      profileCount: profiles, days, participants,
-      practiceParticipants: practiceRows.all(date).map(row => ({ ...row }))
+      profileCount: profiles, days, ...details(date)
+    };
+  }
+
+  function snapshot(nowMs = Date.now(), selectedDate = dayAt(nowMs)) {
+    const report = overview(nowMs);
+    const summary = report.days.find(row => row.date === selectedDate);
+    if (!summary) return null;
+    if (selectedDate === report.date) return { ...report, selectedDate };
+
+    const saved = read.get(selectedDate, Number(accountsOnly));
+    let rows;
+    if (saved) {
+      rows = JSON.parse(saved.rows_json);
+    } else {
+      // Old rollovers kept finishes but discarded attribution. Suppress ambiguous
+      // sets when retained account keys cannot reproduce the verified win count.
+      const table = accountsOnly ? "account_players" : "players";
+      const wins = db.prepare(`
+        SELECT p.name,f.guesses,f.finished FROM finishes f JOIN ${table} p ON p.id=f.player
+        WHERE f.day=? ORDER BY f.guesses,f.finished,f.id
+      `).all(selectedDate);
+      const participants = wins.length === summary.finished ? wins.map(({name, guesses, finished}, i) =>
+        ({name, guesses, finishedAt:new Date(finished).toISOString(), rank:i+1})) : [];
+      rows = {participants, practiceParticipants:[]};
+    }
+    return { ...report, selectedDate, ...rows,
+      dailyComplete: rows.participants.length === summary.players,
+      practiceComplete: rows.practiceParticipants.reduce((n,r)=>n+r.guesses,0) === summary.practiceGuesses
     };
   }
 

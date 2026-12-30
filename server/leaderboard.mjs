@@ -115,8 +115,8 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
   function record(day, key, word, exact, time, login, score) {
     if (accountsOnly) {
       if (!login || staffKey(login)!==key) throw Error("Login required");
-      metrics.purgeStaff(day);
     }
+    metrics.purgeStaff(day);
     const current = player(key);
     db.exec("BEGIN IMMEDIATE");
     try {

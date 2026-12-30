@@ -60,13 +60,15 @@ export function accountReport(db, staffKey, started) {
   }
   return {
     // Persist counts before the existing midnight purge, never the login names.
-    archiveBefore(today) {
+    archiveBefore(today, saveDetails) {
       const days = oldDays.all(today);
       if (!days.length) return;
       db.exec(initArchive);
       const save = db.prepare("INSERT OR IGNORE INTO account_day_totals VALUES (?,?,?,?,?,?)");
       for (const {day:date} of days) {
-        const r=details(date).summary;
+        const rows = details(date);
+        const r = rows.summary;
+        saveDetails(date, rows);
         save.run(date,r.players,r.finished,r.guesses,r.practiceGuesses,r.practiceWins);
       }
     },

@@ -114,3 +114,111 @@ test("ranks and metrics use the same verified accounts, including one-shot wins,
   assert.equal(check.prepare("SELECT count(*) n FROM account_day_totals").get().n,1);
   check.close();
 });
+
+test("owner selects a Beijing day without changing live gameplay or exposing archived logins",async t=>{
+  const {start,req,overview,tomorrow,dbPath}=await setup(t);
+  await start();
+  for (const [user,word] of [["winner","雪山"],["pending","山"]]) {
+    await req("/api/score",user,{mode:"daily",date,word});
+  }
+  const {roundId}=await req("/api/practice","randomplayer",{action:"new"});
+  await req("/api/score","randomplayer",{mode:"practice",roundId,word:"二"});
+  const initial=await overview();
+  const path="/api/admin/overview?date="+date;
+  tomorrow();
+  await start();
+  await req(path,"winner",null,403);
+  const past=await req(path,"boardowner");
+  assert.equal(past.date,dayAt(clock+86400000));
+  assert.equal(past.selectedDate,date);
+  assert.deepEqual(past.days.at(-2),initial.days.at(-1));
+  for(const key of ["participants","practiceParticipants"]) {
+    assert.deepEqual(past[key],initial[key].map(({staffname,...row})=>row));
+  }
+  assert.doesNotMatch(JSON.stringify(past),/staffname|winner|pending|randomplayer|browser_key|fingerprint/);
+  assert.deepEqual((await overview()).participants,[]);
+  for(const bad of ["2026-12-32","2026-12-01","2027-01-01","",date+"&date="+date]) {
+    await req("/api/admin/overview?date="+bad,"boardowner",null,400);
+  }
+  for(let i=0;i<28;i++) tomorrow();
+  assert.deepEqual((await req(path,"boardowner")).participants,past.participants);
+  tomorrow();
+  await overview();
+  await req(path,"boardowner",null,400);
+  const db=new DatabaseSync(dbPath,{readOnly:true});
+  const archived=db.prepare("SELECT rows_json FROM admin_day_details WHERE day=? AND accounts_only=1").get(date);
+  assert.ok(archived);
+  assert.deepEqual(JSON.parse(archived.rows_json),{
+    participants:past.participants, practiceParticipants:past.practiceParticipants
+  });
+  assert.equal(db.prepare("SELECT count(*) n FROM account_day_totals").get().n,1);
+  db.close();
+});
+
+test("pre-upgrade totals keep only reproducible winners and never substitute today's rows", async t=>{
+  const {start,req,tomorrow,dbPath,overview}=await setup(t);
+  await start();
+  for(const [user,word] of [["verified","雪山"],["other","雪"]]){
+    await req("/api/score",user,{mode:"daily",date,word});
+  }
+  const {roundId}=await req("/api/practice","other",{action:"new"});
+  await req("/api/score","other",{mode:"practice",roundId,word:"山"});
+  tomorrow();
+  await overview();
+  const db=new DatabaseSync(dbPath);
+  t.after(()=>db.close());
+  db.exec("DELETE FROM admin_day_details");
+  const history=()=>req("/api/admin/overview?date="+date,"boardowner");
+  const old=await history();
+  assert.equal(old.days.at(-2).players,2);
+  assert.equal(old.participants.length,1);
+  assert.equal(old.participants[0].rank,1);
+  assert.equal(old.dailyComplete,false);
+  assert.equal(old.practiceComplete,false);
+  assert.deepEqual(old.practiceParticipants,[]);
+  assert.doesNotMatch(JSON.stringify(old),/verified|staffname/);
+  db.exec("UPDATE account_day_totals SET finished=0");
+  assert.deepEqual((await history()).participants,[]);
+});
+
+test("verified practice backup restores only the missing history without changing daily rows or totals",async t=>{
+  const {backup}=await import("node:sqlite");
+  const {restorePractice}=await import("../scripts/restore-practice.mjs");
+  const {start,req,tomorrow,dbPath,overview}=await setup(t);
+  await start();
+  await req("/api/score","winner",{mode:"daily",date,word:"雪山"});
+  const {roundId}=await req("/api/practice","tester",{action:"new"});
+  const guess=word=>req("/api/score","tester",{mode:"practice",roundId,word});
+  await guess("山");
+  const [{name}]=(await overview()).practiceParticipants;
+  const db=new DatabaseSync(dbPath);
+  t.after(()=>db.close());
+  const source=dbPath+".backup";
+  await backup(db,source);
+  await guess("雪山");
+  tomorrow();
+  const today=await overview();
+  db.exec("DELETE FROM admin_day_details");
+  const get=()=>req("/api/admin/overview?date="+date,"boardowner");
+  const before=await get();
+  const now=clock+86400000;
+  const run=apply=>restorePractice(source,dbPath,date,{now,apply});
+  assert.equal(run(false).players,1);
+  assert.deepEqual(await get(),before);
+  assert.throws(()=>restorePractice(source,dbPath,date,{now:clock,apply:true}),/window/);
+  assert.throws(()=>restorePractice(source,dbPath,date,{now:clock+30*86400000,apply:true}),/window/);
+  db.exec("UPDATE account_day_totals SET practice_guesses=0");
+  assert.throws(()=>run(true),/conflicts/);
+  db.exec("UPDATE account_day_totals SET practice_guesses=2");
+  assert.equal(run(true).guesses,1);
+  assert.throws(()=>run(true),/already exists/);
+  await start();
+  const past=await get();
+  assert.deepEqual(past.participants,before.participants);
+  assert.deepEqual(past.days,before.days);
+  assert.equal(past.practiceComplete,false);
+  assert.deepEqual(past.practiceParticipants,[{name,guesses:1,wins:0}]);
+  assert.doesNotMatch(JSON.stringify(past),/staffname|tester|browser_key|fingerprint/);
+  assert.deepEqual(await overview(),today);
+  await req("/api/admin/overview?date="+date,"tester",null,403);
+});

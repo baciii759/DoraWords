@@ -253,3 +253,38 @@ test("the same browser shares daily and practice attribution but keeps counts se
   assert.deepEqual(next.days.at(-2), initial.days.at(-1));
   assert.deepEqual(next.practiceParticipants, [{ name: "红茶", staffname: null, guesses: 1, wins: 0 }]);
 });
+
+test("local dashboard archives before purge and drops all login fields", t => {
+  const {db,guesses,finish}=fixture(t);
+  const metrics=openMetrics(db,now);
+  guesses(1,3);
+  guesses(2,2);
+  finish(2,now);
+  metrics.recordPractice(now,true,1);
+  metrics.captureStaff(today,"key1","privateLogin");
+  const report=metrics.snapshot(midnight,today);
+  assert.equal(report.dailyComplete,true);
+  assert.equal(report.practiceComplete,true);
+  assert.deepEqual(report.participants.map(p=>p.guesses),[2,3]);
+  assert.deepEqual(report.practiceParticipants,[{name:"红茶",guesses:1,wins:1}]);
+  db.exec("DELETE FROM attempts");
+  assert.deepEqual(openMetrics(db,midnight).snapshot(midnight,today),report);
+  assert.doesNotMatch(JSON.stringify(report),/privateLogin|staffname|fingerprint/);
+});
+
+test("a long shutdown preserves unarchived daily and practice details beyond the dashboard window", t => {
+  const {db,guesses}=fixture(t);
+  const metrics=openMetrics(db,now);
+  guesses(1,3);
+  metrics.recordPractice(now,true,1);
+  metrics.captureStaff(today,"key1","privateLogin");
+  const later=now+60*86400000;
+  assert.equal(openMetrics(db,later).snapshot(later,today),null);
+  openMetrics(db,later+86400000);
+  const saved=db.prepare("SELECT rows_json FROM admin_day_details WHERE day=? AND accounts_only=0").get(today);
+  assert.ok(saved);
+  assert.deepEqual(JSON.parse(saved.rows_json),{
+    participants:[{name:"红茶",guesses:3,finishedAt:null,rank:null}],
+    practiceParticipants:[{name:"红茶",guesses:1,wins:1}]
+  });
+});
