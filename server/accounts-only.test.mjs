@@ -146,7 +146,11 @@ test("owner selects a Beijing day without changing live gameplay or exposing arc
   await overview();
   await req(path,"boardowner",null,400);
   const db=new DatabaseSync(dbPath,{readOnly:true});
-  assert.equal(db.prepare("SELECT count(*) n FROM admin_day_details").get().n,0);
+  const archived=db.prepare("SELECT rows_json FROM admin_day_details WHERE day=? AND accounts_only=1").get(date);
+  assert.ok(archived);
+  assert.deepEqual(JSON.parse(archived.rows_json),{
+    participants:past.participants, practiceParticipants:past.practiceParticipants
+  });
   assert.equal(db.prepare("SELECT count(*) n FROM account_day_totals").get().n,1);
   db.close();
 });

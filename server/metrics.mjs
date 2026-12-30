@@ -72,12 +72,16 @@ export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
   // Archive only display fields. Never persist the gateway login, player key or guesses themselves.
   const save = db.prepare("INSERT OR IGNORE INTO admin_day_details VALUES (?,?,?)");
   const read = db.prepare("SELECT rows_json FROM admin_day_details WHERE day=? AND accounts_only=?");
-  const expire = db.prepare("DELETE FROM admin_day_details WHERE day < ?");
+  // Archive every pending day, even after downtime longer than the dashboard window.
   const guestDays = db.prepare(`
-    SELECT day FROM attempts WHERE day >= $start AND day < $end
-    UNION SELECT day FROM daily_practice WHERE day >= $start AND day < $end
-    UNION SELECT day FROM daily_staff WHERE day >= $start AND day < $end
-    EXCEPT SELECT day FROM admin_day_details WHERE accounts_only=0
+    SELECT pending.day FROM (
+      SELECT day FROM attempts WHERE day < $end
+      UNION SELECT day FROM daily_practice WHERE day < $end
+      UNION SELECT day FROM daily_staff WHERE day < $end
+    ) AS pending
+    WHERE NOT EXISTS (
+      SELECT 1 FROM admin_day_details WHERE day=pending.day AND accounts_only=0
+    )
   `);
   function saveDetails(date, { participants, practiceParticipants }) {
     save.run(date, Number(accountsOnly), JSON.stringify({
@@ -92,12 +96,10 @@ export function openMetrics(db, startedAt = Date.now(), accountsOnly = false) {
     if (day <= staffDay) return;
     db.exec("SAVEPOINT day_rollover");
     try {
-      const start = dayAt(Date.parse(day) - 29 * dayMs);
       if (accounts) accounts.archiveBefore(day, saveDetails);
       else {
-        for (const row of guestDays.all({start, end:day})) saveDetails(row.day, details(row.day));
+        for (const row of guestDays.all({end:day})) saveDetails(row.day, details(row.day));
       }
-      expire.run(start);
       clearStaff.run(day);
       clearPractice.run(day);
       db.exec("RELEASE day_rollover");
