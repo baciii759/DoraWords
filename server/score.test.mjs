@@ -6,9 +6,10 @@ import { createScorer, isGuess } from "./scoring.mjs";
 import { createApp } from "./http.mjs";
 
 const targetId = data.lexicon.findIndex(entry => entry.w === "摊位");
-let app, base;
+let app, base, scorer;
 before(async () => {
-  app = createApp(await createScorer());
+  scorer = await createScorer();
+  app = createApp(scorer);
   app.listen(0, "127.0.0.1");
   await once(app, "listening");
   base = "http://127.0.0.1:" + app.address().port;
@@ -19,9 +20,7 @@ const send = (body, type = "application/json") => fetch(base + "/api/score", {
   method: "POST", headers: { "Content-Type": type }, body
 });
 async function score(word, id = targetId) {
-  const response = await send(JSON.stringify({ word, targetId: id }));
-  assert.equal(response.status, 200);
-  return response.json();
+  return scorer({ word, targetId: id });
 }
 
 test("keeps raw cosines and returns context-aware scores at two decimal places", async () => {
@@ -102,9 +101,15 @@ test("frontend loads only local assets and server files are private", async () =
   const html = await index.text();
   const script = html.match(/src="(app\.js[^"]*)"/)[1];
   const js = await (await fetch(base + "/" + script)).text();
-  assert.match(js, /fetch\("\/api\/score"/);
+  assert.match(js, /"\/api\/score"/);
+  assert.doesNotMatch(html + js, /window\.WordSense|WORD_SENSE_DATA|targetId|getDailyTarget|getTarget\(|getRandomTargetPool/);
+  const hints = await (await fetch(base + "/words.js")).text();
+  assert.ok(hints.startsWith("window.DORA_SUGGESTIONS="));
+  const names = new Set(data.lexicon.map(e=>e.w));
+  const candidates = JSON.parse(hints.slice(hints.indexOf("=")+1,-1));
+  assert.ok(candidates.length > 100 && candidates.every(w=>!names.has(w)));
   assert.doesNotMatch(html + js, /huggingface|jsdelivr|\.onnx|\.wasm|transformers/i);
-  for (const path of ["/models/bge-small-zh-v1.5/onnx/model_quantized.onnx", "/server/index.mjs", "/package.json", "/.git/config"]) {
+  for (const path of ["/data.js", "/server/puzzles.mjs", "/models/bge-small-zh-v1.5/onnx/model_quantized.onnx", "/server/index.mjs", "/package.json", "/.git/config"]) {
     assert.equal((await fetch(base + path)).status, 404);
   }
 });

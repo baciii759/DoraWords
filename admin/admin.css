@@ -68,12 +68,14 @@ h2{font-size:18px;line-height:1.4;letter-spacing:-.02em}
 .card{padding:22px 24px}
 .cardHead{gap:12px;margin-bottom:19px;min-height:32px}
 #count{font:600 12px/1 Arial,sans-serif;vertical-align:middle;padding:4px 8px;background:#eff0e7;border-radius:8px;color:#536358;margin-left:3px}
-.controls{gap:8px;font-size:12px}
+.detail .cardHead{margin-bottom:13px}
+.controls{gap:8px;font-size:12px;margin-bottom:14px}
 .controls select{padding:0 9px}
-.search{gap:5px;padding:0 10px;min-width:0}
+.search{gap:5px;padding:0 10px;min-width:0;flex:1}
 .search:focus-within{border-color:#57735d}
 .search svg{color:var(--muted);width:15px;height:15px}
-.search input{width:104px;min-width:0;outline:none;padding:0}
+.search input{width:100%;min-width:0;outline:none;padding:0}
+.practiceNote{color:var(--muted);font-size:12px;margin:-2px 0 12px}
 .applied{margin:-4px 0 12px}
 #removeRange{padding:4px 10px;background:#e5f5ce;border-radius:8px;font-size:12px}
 .scroll{overflow-x:auto}
@@ -90,7 +92,14 @@ td:last-child{text-align:right}
 td:first-child{max-width:18em}
 tr+tr td{border-top:1px solid #eceee6}
 tbody tr:hover{background:#fafbf3}
-.person{gap:10px;font-weight:600}
+.person{gap:10px;white-space:normal;overflow-wrap:anywhere}
+.identity{min-width:0;display:grid;gap:2px;line-height:1.35}
+.account{font-weight:700;user-select:all}
+.nickname,.unknown{color:var(--muted);font-size:12px}
+.unknown{font-weight:500}
+.randomTable td:nth-child(2){text-align:center;font-weight:650}
+.randomTable #outcomeHead,.randomTable td:last-child{text-align:right;border-radius:0 9px 9px 0}
+.randomTable td:last-child{font-weight:500}
 .person svg{width:29px!important;height:29px!important;stroke:none!important}
 .badge{display:inline-flex;align-items:center;gap:6px;font-weight:500;font-size:12px;background:#f6efe2;color:#82542a;border-radius:20px;padding:3px 9px}
 .badge:before{content:"";height:6px;width:6px;border-radius:50%;background:#e89a4b}
@@ -147,7 +156,7 @@ details[open] summary:after{transform:rotate(180deg)}
   .card{padding:18px}
   .metric{padding:15px 16px}
   .grid{grid-template-columns:minmax(0,1.7fr) minmax(270px,1fr)}
-  .controls{gap:6px}.search input{width:74px}
+  .controls{gap:6px}
   th,td{padding:9px 7px}
   .bucket{grid-template-columns:52px 1fr 23px;gap:8px}
 }
@@ -173,9 +182,10 @@ details[open] summary:after{transform:rotate(180deg)}
   .ic{width:28px;height:28px;border-radius:9px}.ic svg{width:16px;height:16px}
   .focus:before{right:-65px;bottom:-144px}.focus:after{display:none}
   h2{font-size:16px}.cardHead{margin-bottom:12px}
-  .controls{width:100%}.search{flex:1}.search input{width:100%}
+  .detailModes button{padding:6px 8px}
   .scroll table{font-size:12px}.person svg{display:none}
-  td,th{padding:9px 5px}.person{max-width:102px;white-space:normal;overflow-wrap:anywhere}
+  td,th{padding:9px 5px}.person{max-width:135px}
+  .nickname,.unknown{font-size:11px}
   .badge{font-size:11px;padding:2px 6px;gap:3px}
   .histFoot b{display:block;margin-left:0}
   .chartLegend{gap:5px 12px}
@@ -189,10 +199,15 @@ details[open] summary:after{transform:rotate(180deg)}
   .nav a{font-size:11px}
   .brand span{font-size:12px}
   .metric{padding:12px}.metric .big{font-size:29px}
-  .search input{width:100px}
   .scroll table{font-size:11px}
   .scroll th{font-size:11px}
-  .badge:before{display:none}
+  td,th{padding-inline:3px}
+  .badge{padding-inline:4px}
+  .badge:before,.fullLabel{display:none}
   .random{gap:35px}
+}
+@media(max-width:370px){
+  .detailModes{width:100%}
+  .detailModes button{flex:1}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}

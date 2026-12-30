@@ -441,6 +441,7 @@
       const domains = Array.from(new Set(group.d.split(/\s+/).concat(extraDomains)));
       rawList.push({
         w: word,
+        description: entry[2] || "",
         c: group.c,
         d: domains,
         t: entry[1].split(/\s+/).filter(Boolean),
@@ -463,7 +464,5 @@
     return item.target;
   });
 
-  const data = { lexicon: LEXICON, targets: TARGETS };
-  if (typeof window !== "undefined") window.WORD_SENSE_DATA = data;
-  else module.exports = data;
+  module.exports = { lexicon: LEXICON, targets: TARGETS };
 })();

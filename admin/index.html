@@ -51,21 +51,33 @@
       <div class="grid">
         <section class="card detail">
           <div class="cardHead"><h2>今日参与明细 <span id="count"></span></h2>
-            <div class="controls">
-              <label class="search"><svg><use href="#search"/></svg><input id="filter" aria-label="搜索玩家昵称" placeholder="搜索昵称" type="search" maxlength="32" autocomplete="off"></label>
-              <select id="status" aria-label="按通关状态筛选"><option value="all">全部状态</option><option value="done">已通关</option><option value="playing">未通关</option></select>
+            <div class="period detailModes" role="group" aria-label="参与明细模式">
+              <button type="button" id="dailyMode" aria-pressed="true">每日一题</button>
+              <button type="button" id="practiceMode" aria-pressed="false">随机出题</button>
             </div>
           </div>
+          <div class="controls">
+            <label class="search"><svg><use href="#search"/></svg><input id="filter" aria-label="搜索登录账号或游戏昵称" placeholder="搜索账号或昵称" type="search" maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+            <select id="status" aria-label="按通关状态筛选"><option value="all">全部状态</option><option value="done">已通关</option><option value="playing">未通关</option></select>
+          </div>
+          <p class="practiceNote" id="practiceNote" hidden>随机题按当天实际评分的账号统计，换日后清除个人明细。</p>
           <div class="applied" hidden><button id="removeRange" type="button"></button></div>
           <div class="scroll">
-            <table aria-label="今日每日题玩家"><thead><tr><th>玩家昵称</th><th>状态</th><th aria-sort="none"><button type="button" id="sort">猜测次数 <span>↕</span></button></th><th>通关时间</th><th>名次</th></tr></thead><tbody id="rows"></tbody></table>
+            <table id="participants" aria-label="今日每日题玩家">
+              <thead><tr>
+                <th>账号 / 昵称</th><th id="stateHead">状态</th>
+                <th aria-sort="none"><button type="button" id="sort"><span id="sortName">猜测</span><span class="fullLabel">次数</span> <span id="sortArrow">↕</span></button></th>
+                <th id="outcomeHead">通关时间</th><th id="rankHead">名次</th>
+              </tr></thead>
+              <tbody id="rows"></tbody>
+            </table>
             <p class="empty" id="empty" hidden></p>
           </div>
           <div class="pagination" id="pages" hidden><span id="pageInfo"></span><button id="prev" type="button">上一页</button><button id="next" type="button">下一页</button></div>
         </section>
 
         <section class="card hist">
-          <div class="cardHead"><h2>猜测次数分布</h2><span class="sub">今日 · 人数</span></div>
+          <div class="cardHead"><h2>猜测次数分布</h2><span class="sub">每日一题 · 今日人数</span></div>
           <div id="bars" aria-label="筛选每日题猜测次数"></div>
           <div class="histFoot"><span>人均 <b id="avg">—</b></span><span>中位数 <b id="median">—</b></span><span>最高 <b id="max">—</b></span></div>
         </section>
@@ -82,14 +94,15 @@
           <div class="random"><div><p>成功评分</p><strong id="practiceGuesses"></strong></div><div><p>其中命中</p><strong id="practiceWins"></strong></div><svg><use href="#dice"/></svg></div>
           <p class="start" id="practiceStart"></p>
           <div class="profiles"><span>累计玩家档案</span><strong id="profiles"></strong></div>
-          <p class="start">包含只查看过榜单的浏览器。</p>
+          <p class="start">累计有效账号，包含只查看过榜单的用户。</p>
         </section>
       </div>
       <details class="explain">
         <summary><svg><use href="#help"/></svg>统计说明</summary>
-        <p>每日题按北京时间零点换日。参与人数按当天至少猜过一次的浏览器身份去重。更换设备、浏览器或清除 Cookie 后可能重复计数。榜单昵称显示当前值。</p>
+        <p>每日题按北京时间零点换日。参与人数按当天至少猜过一次的登录账号去重。同一账号更换设备或清除 Cookie 后仍算一人。未确认账号的记录不计入榜单、参与人数和通关率。榜单昵称显示当前值。</p>
+        <p>每行上方显示今日请求中获取的登录账号，下方显示游戏昵称。明细中的账号仅供本看板查看，换日后清除。</p>
         <p>每日题中的同一猜测只计一次，命中也算一次。猜测次数分布包含所有参与者，点击区间可筛选明细。通关率为当日通关人数除以当日参与人数。</p>
-        <p>随机题统计成功的非每日评分请求，重复请求也会计入。没有完整记录的日期显示为短横线。打开看板不会生成游戏档案。</p>
+        <p>随机题统计成功的非每日评分请求，重复请求也会计入。个人明细仅保留当天的评分次数与命中次数，换日后只保留每日汇总。历史数据无法区分有效账号时，相应指标显示为短横线。打开看板不会生成游戏档案。</p>
       </details>
     </div>
   </main>

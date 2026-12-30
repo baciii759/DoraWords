@@ -1,7 +1,5 @@
-import { Tokenizer } from "@huggingface/tokenizers";
-import * as ort from "onnxruntime-web";
+import { createEmbedder } from "./embedding.mjs";
 import data from "../data.js";
-import { readModel } from "./model-files.mjs";
 
 const entries = new Map(data.lexicon.map(entry => [entry.w, entry]));
 const vocabulary = new Set(entries.keys());
@@ -22,43 +20,16 @@ function partialOverlap(first, second) {
   return !first.includes(second) && !second.includes(first) && [...first].some(c => second.includes(c));
 }
 
+export function isWord(word) {
+  return typeof word === "string" && /^[\u3400-\u9fffA-Za-z0-9]{1,12}$/.test(word);
+}
+
 export function isGuess(value) {
-  return typeof value?.word === "string" && /^[\u3400-\u9fffA-Za-z0-9]{1,12}$/.test(value.word)
-    && Number.isInteger(value.targetId) && value.targetId >= 0 && value.targetId < data.lexicon.length;
+  return isWord(value?.word) && Number.isInteger(value.targetId) && value.targetId >= 0 && value.targetId < data.lexicon.length;
 }
 
-function int64(values) {
-  return new ort.Tensor("int64", BigInt64Array.from(values, BigInt), [1, values.length]);
-}
-
-export async function createScorer() {
-  const tokenizer = new Tokenizer(
-    JSON.parse(await readModel("tokenizer.json")),
-    JSON.parse(await readModel("tokenizer_config.json"))
-  );
-  // Run the original ONNX WASM kernels in Node, using local assets only.
-  ort.env.wasm.numThreads = 1;
-  const model = await ort.InferenceSession.create(await readModel("onnx/model_quantized.onnx"), {
-    executionProviders: ["wasm"]
-  });
-  const cache = new Map();
-
-  async function embed(word) {
-    if (cache.has(word)) return cache.get(word);
-    const { ids, attention_mask } = tokenizer.encode(word);
-    const { last_hidden_state: output } = await model.run({
-      input_ids: int64(ids),
-      attention_mask: int64(attention_mask),
-      token_type_ids: int64(ids.map(() => 0))
-    });
-    const cls = output.data.subarray(0, output.dims[2]);
-    const norm = Math.hypot(...cls);
-    if (cls.length !== 512 || !Number.isFinite(norm) || !norm) throw new Error("Invalid embedding");
-    const vector = cls.map(x => x / norm);
-    // Only keep public lexicon entries. Free-form inputs are not added to the cache.
-    if (vocabulary.has(word)) cache.set(word, vector);
-    return vector;
-  }
+export async function createScorer({ sharedEmbed } = {}) {
+  const embed = sharedEmbed ?? await createEmbedder(vocabulary);
 
   // Compare a word with both the whole scene and its strongest associated term.
   // A generic term that occurs in many scenes is less informative.

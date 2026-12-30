@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
+import { gatewayLogin } from "./identity.mjs";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { createAdmin } from "./admin.mjs";
 import { createUpdates } from "./updates.mjs";
-import { isGuess } from "./scoring.mjs";
-import { browserKey, dayAt, openBoard, targetFor } from "./leaderboard.mjs";
+import { suggestions, migrationPublicKey } from "./puzzles.mjs";
+import { isGuess, isWord } from "./scoring.mjs";
+import { browserKey, dayAt, openBoard } from "./leaderboard.mjs";
 
 const assets = new Map();
 for (const [name, type] of Object.entries({
@@ -11,19 +14,71 @@ for (const [name, type] of Object.entries({
   "styles.css": "text/css",
   "daily.css": "text/css",
   "app.js": "text/javascript",
-  "data.js": "text/javascript",
   "leaderboard.js": "text/javascript",
   "THIRD_PARTY_NOTICES.md": "text/plain"
 })) {
   assets.set("/" + name, { type, body: readFileSync(new URL("../" + name, import.meta.url)) });
 }
 assets.set("/", assets.get("/index.html"));
+assets.set("/words.js", {
+  type: "text/javascript",
+  body: Buffer.from("window.DORA_SUGGESTIONS=" + JSON.stringify(suggestions) + ";")
+});
 
-export function createApp(score, { dbPath, now = Date.now, accessFile } = {}) {
-  const board = openBoard(dbPath, now());
+// Bound rapid submissions per player without limiting a game's total guesses.
+function limiter() {
+  const buckets = new Map();
+  return (key, now) => {
+    const last = buckets.get(key);
+    const amount = last ? Math.min(10, last.amount + Math.max(0, now - last.at) / 500) : 10;
+    if (amount < 1) return false;
+    buckets.delete(key);
+    buckets.set(key, { at: now, amount: amount - 1 });
+    if (buckets.size > 10000) buckets.delete(buckets.keys().next().value);
+    return true;
+  };
+}
+
+export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pickDaily, fullScore, rollout, listener,
+  gameProxy = process.env.DORAWORDS_GAME_PROXY ?? (process.env.NODE_ENV === "production"
+    ? process.env.DORAWORDS_ADMIN_PROXY ?? "" : null)
+} = {}) {
+  const accountsOnly = gameProxy !== null;
+  const board = openBoard(dbPath, now(), pickDaily, rollout, accountsOnly);
+  const allow = limiter();
+  function playerKey(req, res) {
+    const login = gatewayLogin(req);
+    return login ? board.staffKey(login) : browserKey(req, res);
+  }
+  function dailyProgress(req, date, key, me) {
+    if (!gatewayLogin(req)) return {};
+    return { guesses: me?.guesses ?? board.pendingCount(date, key) };
+  }
+  function capture(req, key) {
+    const login = gatewayLogin(req);
+    if (!login) return;
+    try {
+      board.captureStaff(dayAt(now()), key, login);
+    } catch {
+      console.warn("Private activity label unavailable");
+    }
+  }
+  let cleanup;
+  function scheduleCleanup() {
+    const interval = 86400000;
+    const untilMidnight = interval - ((now() + 8 * 3600000) % interval);
+    cleanup = setTimeout(() => {
+      try { board.purgeStaff(dayAt(now())); }
+      catch { console.warn("Daily cleanup deferred"); }
+      scheduleCleanup();
+    }, untilMidnight + 100);
+    cleanup.unref();
+  }
+  scheduleCleanup();
   const admin = createAdmin({ accessFile, snapshot: board.snapshot, now });
   const updates = createUpdates(now);
-  const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
+  const server = listener || createServer({ requestTimeout: 15000, headersTimeout: 10000 });
+  server.on("request", async (req, res) => {
     const path = req.url.split("?", 1)[0];
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");
@@ -33,21 +88,33 @@ export function createApp(score, { dbPath, now = Date.now, accessFile } = {}) {
       res.end(JSON.stringify(payload));
     };
 
+    // Even GETs like the leaderboard can create a profile. Gate every game
+    // API before lookup, rate limiting, inference or any per-request write.
+    const home = path === "/" || path === "/index.html";
+    if (accountsOnly && (home || path.startsWith("/api/"))) {
+      const trusted = req.socket.remoteAddress === gameProxy;
+      if (!trusted || !gatewayLogin(req)) {
+        const status = trusted ? 401 : 403;
+        if (!home) return reply(status, { error: "login_required" });
+        res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'" });
+        return res.end('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DoraWords · 请登录</title><h1>DoraWords</h1><p>未确认登录账号。请通过公司网关登录后刷新页面。</p></html>');
+      }
+    }
+
     if (req.method === "GET" || req.method === "HEAD") {
       if (path === "/healthz") return reply(200, { status: "ready" });
+      if (path === "/api/migration-key") return reply(200, { publicKey: migrationPublicKey() });
       if (path === "/api/me") {
-        // Informational only. Do not use a plaintext forward header as a login credential.
-        const login = req.headers.staffname;
-        const rtx = typeof login === "string" && /^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/.test(login)
-          ? login : null;
-        return reply(200, { rtx });
+        return reply(200, { rtx: gatewayLogin(req) });
       }
       if (path === "/api/daily" || path === "/api/leaderboard") {
         try {
-          const key = browserKey(req, res);
+          const key = playerKey(req, res);
+          if (req.method === "GET") capture(req, key);
           if (path === "/api/daily") {
             const date = dayAt(now());
-            return reply(200, { date, me: board.standing(date, key) });
+            const me = board.standing(date, key);
+            return reply(200, { date, me, ...dailyProgress(req, date, key, me) });
           }
           const since = new URLSearchParams(req.url.split("?")[1]).get("since");
           if (since && req.method === "GET") {
@@ -62,17 +129,24 @@ export function createApp(score, { dbPath, now = Date.now, accessFile } = {}) {
       }
       const asset = assets.get(path);
       if (asset) {
-        if (asset.type === "text/html") browserKey(req, res);
+        let body = asset.body;
+        if (asset.type === "text/html") {
+          const key = playerKey(req, res);
+          if (gatewayLogin(req)) {
+            const scope = createHash("sha256").update("save/" + key).digest("hex").slice(0, 32);
+            body = Buffer.from(body.toString().replace("<html ", '<html data-save-id="' + scope + '" '));
+          }
+        }
         res.writeHead(200, {
           "Content-Type": asset.type + "; charset=utf-8",
-          "Content-Length": asset.body.length,
+          "Content-Length": body.length,
           "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
         });
-        return res.end(asset.body);
+        return res.end(body);
       }
     }
 
-    if (path !== "/api/score" && path !== "/api/profile") return reply(404, { error: "not_found" });
+    if (!["/api/score", "/api/profile", "/api/practice"].includes(path)) return reply(404, { error: "not_found" });
     if (req.method !== "POST") {
       res.setHeader("Allow", "POST");
       return reply(405, { error: "method_not_allowed" });
@@ -103,7 +177,7 @@ export function createApp(score, { dbPath, now = Date.now, accessFile } = {}) {
         return reply(400, { error: "invalid_name" });
       }
       try {
-        const updated = board.rename(day, browserKey(req, res), guess.name);
+        const updated = board.rename(day, playerKey(req, res), guess.name);
         if (!updated) return reply(409, { error: "name_taken" });
         updates.changed();
         return reply(200, { ...updated, version: updates.version() });
@@ -111,38 +185,82 @@ export function createApp(score, { dbPath, now = Date.now, accessFile } = {}) {
         return reply(503, { error: "board_unavailable" });
       }
     }
-    if (!isGuess(guess)) return reply(400, { error: "invalid_guess" });
+    // Old tabs send their existing choice and check cosine locally. Never accept a
+    // client-selected daily answer, and never use the legacy path for a v4 round.
+    const legacy = path === "/api/score" && !req.headers["x-dorawords-client"] &&
+      req.headers["sec-fetch-site"] === "same-origin" &&
+      /(?:^|;\s*)dw_player=[a-f0-9]{64}(?:;|$)/.test(req.headers.cookie || "") &&
+      isGuess(guess) && !Object.hasOwn(guess, "roundId") &&
+      (guess.mode === "daily" || !Object.hasOwn(guess, "mode"));
+    if (!guess || typeof guess !== "object" || Array.isArray(guess) ||
+        (!legacy && Object.hasOwn(guess, "targetId")) || Object.hasOwn(guess, "target")) {
+      return reply(400, { error: "invalid_guess" });
+    }
     const daily = guess.mode === "daily";
-    if (daily && (guess.date !== day || guess.targetId !== targetFor(day))) {
-      return reply(409, { error: "day_changed", date: day });
+    if (path === "/api/practice") {
+      if (!["resume", "new", "migrate"].includes(guess.action)) return reply(400, { error: "invalid_action" });
+    } else {
+      if (!isWord(guess.word) || (!daily && !legacy && guess.mode !== "practice")) {
+        return reply(400, { error: "invalid_guess" });
+      }
+      if (daily && (guess.date !== day || (legacy && day !== board.puzzles.upgradeDay))) {
+        return reply(409, { error: "day_changed", date: day });
+      }
     }
     try {
-      const key = daily ? browserKey(req, res) : null;
+      const key = playerKey(req, res);
+      if (!allow(key, now())) {
+        res.setHeader("Retry-After", "1");
+        return reply(429, { error: "too_fast" });
+      }
+      if (path === "/api/practice") {
+        const roundId = guess.action === "migrate"
+          ? board.puzzles.migrate(key, guess.sealed, now())
+          : board.puzzles.practice(key, guess.action, day, now());
+        if (!roundId) return reply(409, { error: "migration_failed" });
+        return reply(200, { roundId });
+      }
       const locked = me => reply(409, { error: "daily_completed", date: day, me });
       const previous = daily && board.standing(day, key);
-      if (previous) return locked(previous);
-      const result = await score({ word: guess.word, targetId: guess.targetId });
+      if (previous) {
+        capture(req, key);
+        return locked(previous);
+      }
+      const puzzle = daily ? board.puzzles.dailyForScore(day)
+        : legacy ? { targetId: guess.targetId, version: null } : board.puzzles.roundForScore(key, guess.roundId);
+      const expired = () => reply(409, { error: "round_changed" });
+      if (!puzzle) return expired();
+      // Old tabs require the legacy scoring protocol. Never mix engines on a full daily puzzle.
+      if (legacy && puzzle.version !== null) return reply(409, { error: "day_changed", date: day });
+      const score = puzzle.version === null ? legacyScore : puzzle.version === "full-v2" ? fullScore : null;
+      if (typeof score !== "function") return reply(503, { error: "scoring_unavailable" });
+      const { score: value, exact, cosine } = await score({ word: guess.word, targetId: puzzle.targetId });
+      const result = legacy ? { score: value, exact, cosine } : { score: value, exact };
+      const timestamp = now();
       if (!daily) {
-        // Analytics must not make an otherwise successful practice guess fail.
+        if (!legacy && !board.puzzles.commitRound(key, guess.roundId, exact, timestamp)) return expired();
         try {
-          board.recordPractice(now(), result.exact);
+          board.recordPractice(timestamp, exact, board.playerId(key));
+          capture(req, key);
         } catch {
           console.warn("Practice counter unavailable");
         }
         return reply(200, result);
       }
-      const timestamp = now();
       if (dayAt(timestamp) !== day) return reply(409, { error: "day_changed", date: dayAt(timestamp) });
-      // A second tab can finish while inference is in progress. Check again in the transaction.
-      const record = board.record(day, key, guess.word, result.exact, timestamp);
+      const record = board.record(day, key, guess.word, exact, timestamp, gatewayLogin(req));
       if (record.locked) return locked(record.me);
+      if (!accountsOnly) capture(req, key);
       if (record.me) updates.changed();
-      return reply(200, { ...result, standing: record.me });
+      return reply(200, { ...result, standing: record.me, ...dailyProgress(req, day, key, record.me) });
     } catch {
       return reply(503, { error: "scoring_unavailable" });
     }
   });
-  server.on("close", () => board.close());
+  server.on("close", () => {
+    clearTimeout(cleanup);
+    board.close();
+  });
   server.endWatches = updates.changed;
   return server;
 }
