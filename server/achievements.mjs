@@ -43,7 +43,7 @@ export const ACHIEVEMENTS = Object.freeze([
   },
   {
     id: "never-give-up", series: "precision", title: "百折不挠",
-    description: "单局使用 51 次或更多猜测后最终命中。", rarity: "advanced", points: 20, icon: "mountain-flag", goal: 1
+    description: "单局使用超过 100 次猜测后最终命中。", rarity: "advanced", points: 20, icon: "mountain-flag", goal: 1
   },
   {
     id: "three-step", series: "precision", title: "三步之内",
@@ -322,7 +322,7 @@ export function openAchievements(db, clock = Date.now) {
       };
       add(count <= 10, "ten-step");
       add(count <= 3, "three-step");
-      add(count >= 51, "never-give-up");
+      add(count > 100, "never-give-up");
       add(profile.quick_win_streak >= 3, "triple-streak");
       add(count === 1, "one-shot");
       add(lowStart, "low-return");

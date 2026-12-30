@@ -66,6 +66,7 @@ test("achievement catalogue keeps the approved 26 badges and has one icon for ev
   assert.equal(ACHIEVEMENTS.find(item => item.id === "daily-top-ten").description, "某天结算时进入当日榜单前十。");
   assert.equal(ACHIEVEMENTS.find(item => item.id === "daily-top-three").description, "某天结算时进入当日榜单前三。");
   assert.equal(ACHIEVEMENTS.find(item => item.id === "daily-fastest").description, "某天结算时排名当日第一。");
+  assert.equal(ACHIEVEMENTS.find(item => item.id === "never-give-up").description, "单局使用超过 100 次猜测后最终命中。");
   assert.ok(!ACHIEVEMENTS.some(item => item.id === "name-set"));
   assert.equal(ACHIEVEMENTS.filter(item => item.rarity === "common").length, 7);
   assert.equal(ACHIEVEMENTS.filter(item => item.rarity === "advanced").length, 8);
@@ -112,7 +113,7 @@ test("practice precision tracks unique guesses, long comebacks, low starts and t
     player, "long", "第一次低分", 5, false, time
   ), []);
   assert.equal(items(achievements.view("precision")).find(item => item.id === "novice").progress, 1);
-  for (let index = 2; index <= 50; index++) {
+  for (let index = 2; index <= 100; index++) {
     achievements.practiceScored(player, "long", "长路" + index, 30, false, time);
   }
   const longWin = achievements.practiceScored(player, "long", "终于命中", 100, true, time);
@@ -133,6 +134,25 @@ test("practice precision tracks unique guesses, long comebacks, low starts and t
   assert.deepEqual(ids(near), ["near-miss"]);
   const almost = achievements.practiceScored(player, "near", "就在眼前", 99.2, false, time);
   assert.deepEqual(ids(almost), ["hairline"]);
+});
+
+test("never-give-up unlocks only after more than 100 guesses before the final hit", () => {
+  const { achievements, person } = memory();
+  const time = Date.parse("2026-12-29T04:00:00.000Z");
+
+  const hundredth = person("hundredth");
+  for (let index = 1; index <= 99; index++) {
+    achievements.practiceScored(hundredth, "at-100", "第" + index + "个", 30, false, time);
+  }
+  const atHundred = achievements.practiceScored(hundredth, "at-100", "第一百个命中", 100, true, time);
+  assert.ok(!ids(atHundred).includes("never-give-up"));
+
+  const hundredFirst = person("hundred-first");
+  for (let index = 1; index <= 100; index++) {
+    achievements.practiceScored(hundredFirst, "at-101", "第" + index + "个", 30, false, time);
+  }
+  const atHundredOne = achievements.practiceScored(hundredFirst, "at-101", "第一百零一个命中", 100, true, time);
+  assert.ok(ids(atHundredOne).includes("never-give-up"));
 });
 
 test("changing a random puzzle mid-round breaks the quick-win streak", () => {
