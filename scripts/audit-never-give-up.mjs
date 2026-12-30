@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { qualifiesNeverGiveUp, NEVER_GIVE_UP_MIN } from "../server/achievements.mjs";
 
@@ -27,7 +28,7 @@ export function auditNeverGiveUp(db) {
   return result;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   if (process.argv.length !== 3) throw Error("Usage: node scripts/audit-never-give-up.mjs DATABASE");
   const db = new DatabaseSync(process.argv[2], { readOnly: true });
   try {
