@@ -124,7 +124,7 @@
       return parsed.filter(item =>
         typeof item?.w === "string" && item.w.length <= 12 && isValidWord(item.w) &&
         Number.isFinite(item.score) && item.score >= 0 && item.score <= 100
-      ).map(item => ({ w: item.w, score: Number(item.score.toFixed(2)) }));
+      ).map(item => ({ w: item.w, score: Number(item.score.toFixed(2)), ...(["4","5"].includes(item.revision)?{revision:item.revision}:{}) }));
     } catch {
       return [];
     }
@@ -203,6 +203,11 @@
     activeCode = next.code;
     saveCode(activeCode);
     render();
+    if (next.status==="racing" && window.DoraScoreHistory) {
+      const list=guesses;
+      window.DoraScoreHistory.refresh(list,{mode:"room",code:next.code,roundNo:next.roundNo},
+        TRACK_PREFIX+roundKey,()=>open && currentRoundKey===roundKey && guesses===list && room?.status==="racing",render);
+    }
   }
 
   /* Polling */
@@ -1192,7 +1197,7 @@
     }
     busy = false;
     if (!data.duplicate) {
-      guesses.push({ w: word, score: Number(data.score.toFixed(2)) });
+      guesses.push({ w: word, score: Number(data.score.toFixed(2)), revision:window.DoraScoreHistory?.revision });
       saveGuesses();
       newWord = word;
     }

@@ -222,3 +222,33 @@ details[open] summary:after{transform:rotate(180deg)}
   .detailModes button{flex:1}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+/* Room activity follows the date selected above the overview. */
+.roomReport{margin:0 0 18px}
+.roomReport .cardHead,.roomHeading,.roomLive,.roomFoot{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.roomReport .cardHead{justify-content:flex-start;margin-bottom:15px}
+.roomLive{color:var(--green);font-size:12px;background:#edf5e1;border-radius:16px;padding:5px 12px}
+.roomLive i{width:7px;height:7px;background:#408553;border-radius:50%}
+.roomLive span+span{padding-left:10px;border-left:1px solid #cddac1}
+#openRoomDetails{color:var(--green);font-weight:600;font-size:13px;margin-left:auto;border-radius:9px;padding:6px 10px;background:#eff4e8}
+#openRoomDetails:hover{background:#e4efcf}
+.roomFigures{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+.roomFigures>div{display:grid;gap:4px;align-content:start;background:#f5f6ee;border-radius:14px;padding:13px 16px}
+.roomFigures>div:first-child{background:#e7f4cd}
+.roomFigures span{color:#485e50;font-size:13px;font-weight:550}
+.roomFigures strong{font:700 29px/1.25 Arial,sans-serif;overflow-wrap:anywhere}
+.roomFigures small,.roomFoot{color:var(--muted);font-size:12px}
+.roomFoot{justify-content:space-between;margin-top:12px;gap:5px}
+#trendMode{font:inherit;font-weight:inherit;padding-right:6px}
+.roomTable td:nth-child(n+2),.roomTable th:nth-child(n+2){text-align:center}
+.roomTable td:last-child,.roomTable th:last-child{text-align:right}
+.detail .cardHead{flex-wrap:wrap}
+@media(max-width:1060px){.roomFigures{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:600px){
+ .roomReport{margin-bottom:10px}
+ .roomFigures{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ .roomFigures>div{padding:11px 12px}.roomFigures strong{font-size:25px}
+ .roomFigures small,.roomFoot{font-size:11px}.roomLive{order:3;font-size:11px}
+ .roomReport .cardHead{gap:7px}.roomReport .roomHeading{gap:5px}
+ .detailModes{width:100%}.detailModes button{flex:1;white-space:nowrap;padding-inline:4px}
+}

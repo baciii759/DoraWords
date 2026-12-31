@@ -179,12 +179,26 @@
     }
   }
 
+  function refreshHistory(session) {
+    const daily = !!session.date;
+    if (!window.DoraScoreHistory || session.won || (!daily && (!session.roundId || loadingPractice || practiceError))) return;
+    const current = () => currentSession() === session && session.status === "playing" &&
+      (!daily || (session.date === dateKey() && !dailyComplete()));
+    const scope = daily ? {mode:"daily", date:session.date} : {mode:"practice", roundId:session.roundId};
+    window.DoraScoreHistory.refresh(session.guesses,scope,migratingPractice ? PENDING_KEY : STATE_KEY,current,()=>{
+      renderHero(session);
+      renderStatus(session);
+      renderHistory(session);
+      renderTemperature(session);
+    });
+  }
+
   function cleanSession(session, date) {
     const history = Array.isArray(session?.guesses) ? session.guesses : [];
     const guesses = history
       .filter(g => typeof g?.w === "string" && g.w.length <= 12 &&
         isValidWord(g.w) && Number.isFinite(g.score) && g.score >= 0 && g.score <= 100)
-      .map(g => ({ w: g.w, score: Number(g.score.toFixed(2)) }));
+      .map(g => ({ w: g.w, score: Number(g.score.toFixed(2)), ...(["4","5"].includes(g.revision)?{revision:g.revision}:{}) }));
     const won = guesses.at(-1)?.score === 100;
     const base = { guesses, status: won ? "won" : "playing", won, recorded: won && Boolean(session.recorded) };
     if (date) return { ...base, date };
@@ -360,7 +374,10 @@
     updateInputState();
     try {
       const response = await fetch("/api/daily", { redirect: "error", signal: AbortSignal.timeout(6000) });
-      if (response.ok) acceptStanding(await response.json());
+      if (response.ok) {
+        acceptStanding(await response.json());
+        if (state.daily.date === date) refreshHistory(state.daily);
+      }
     } catch {
       // The score endpoint also checks completion before accepting a guess.
     } finally {
@@ -678,7 +695,7 @@
     }
 
     if (mode === "daily" && Number.isSafeInteger(result.guesses)) dailyGuesses = result.guesses;
-    session.guesses.push({ w: word, score: result.score });
+    session.guesses.push({ w: word, score: result.score, revision:window.DoraScoreHistory?.revision });
     const justEnded = Boolean(result.exact);
     if (result.newlyUnlocked.length) {
       if (justEnded) {
@@ -751,6 +768,7 @@
     state.mode = nextMode;
     if (nextMode === "practice") {
       if (!state.practice.won && (!state.practice.roundId || practiceError)) loadPractice();
+      else refreshHistory(state.practice);
     } else checkDaily();
     saveState();
     clearInput();
@@ -814,6 +832,7 @@
       if (currentMode() === "practice") {
         renderAll();
         if (practiceError) showHintError(practiceError);
+        else refreshHistory(state.practice);
         if (action === "new" && !practiceError && !getOpenModal() && window.matchMedia("(min-width: 761px)").matches) {
           dom.guessInput.focus({ preventScroll: true });
         }

@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 import data from "../../data.js";
+import { makePhrases } from "./phrases.mjs";
+import { makeContexts } from "./contexts.mjs";
+import { makeEvidence } from "./evidence.mjs";
 import { loadWords } from "./wordvectors.mjs";
 const dot = (a,b) => {let s=0; for(let i=0;i<a.length;i++) s+=a[i]*b[i]; return s;};
 const avg = a => a.reduce((s,x)=>s+x,0)/Math.max(a.length,1);
@@ -70,8 +73,8 @@ export const featureNames=[
   'siblings_translated','combined','head','modifier','word_extra','same_tail_ratio','cross_pos','same_first','prefix_contains'
 ];
 
-export function createFeatures(encode, { lite = false } = {}) {
-  const {vector,mean,unit}= lite ? {} : loadWords();
+export function createFeatures(encode, { lite = false, learned = false, signals } = {}) {
+  const {vector,mean,unit,lookup}= lite ? {} : loadWords();
   const concepts = conceptLookup();
   const cached=new Map();
   function wordVec(w) {
@@ -99,7 +102,11 @@ export function createFeatures(encode, { lite = false } = {}) {
     profiles.set(e.w,ret);
     return ret;
   }
-  return async function features(target,guess) {
+  const evidence = lite ? null : makeEvidence(prepare, wordVec);
+  const context = learned ? makeContexts(encode,wordVec) : null;
+  const additional=signals?.({lookup,wordVec,refs,mean,unit,concepts});
+  const phrases = learned ? makePhrases(prepare) : null;
+  return async function features(target,guess, extended=false) {
     const profile = await prepare(byWord.get(target));
     const statics = new Array(13).fill(0);
     if (!lite) {
@@ -129,6 +136,14 @@ export function createFeatures(encode, { lite = false } = {}) {
       +(guess.startsWith(target))*target.length/guess.length
     ];
     if (f.length!==featureNames.length || !f.every(Number.isFinite)) throw Error("Invalid scoring features");
+    if (extended && learned) {
+      const capture=additional && extended==="v5" ? {} : null;
+      const clues=await evidence(target,guess,f,b,profile,capture);
+      const situations=await context(target,guess,b,wordVec(guess).v,capture);
+      const lexical=await phrases(target,guess);
+      const base=f.concat(clues,situations,lexical);
+      return capture ? {base,...additional(target,guess,profile,f,capture,lexical,b)} : base;
+    }
     return f;
   };
 }

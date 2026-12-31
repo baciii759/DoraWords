@@ -400,3 +400,39 @@ test("HTTP achievement API isolates players, persists unlocks and never exposes 
   rows.close();
   assert.ok(!dumped.includes("春天"));
 });
+
+test("long-win audit separates legacy badges, round evidence and aggregate totals", async () => {
+  const { auditNeverGiveUp } = await import("../scripts/audit-never-give-up.mjs");
+  const { db, person } = memory();
+  const old = person("old"), current = person("current"), other = person("other");
+  db.prepare("INSERT INTO player_achievements VALUES(?, 'never-give-up', ?, 1)").run(old, NOON);
+  db.exec("DROP TABLE achievement_long_wins");
+  assert.equal(auditNeverGiveUp(db).unverified, 1);
+  const game = openAchievements(db, () => NOON);
+  const play = (player, round, n, win, when) => {
+    let changes;
+    for (let i = 1; i <= n; i++) {
+      const exact = win && i === n;
+      changes = game.practiceScored(player, round, String(i), exact ? 100 : 40, exact, when);
+    }
+    return ids(changes);
+  };
+  play(other, "a", 51, true, NOON);
+  play(other, "b", 100, true, NOON + 86400000);
+  play(other, "c", 101, false, NOON + 86400000);
+  assert.ok(play(current, "d", 101, true, NOON).includes("never-give-up"));
+  assert.deepEqual(auditNeverGiveUp(db), {
+    minimum: 101, awarded: 2, verified: 1, unverified: 1, belowMinimum: 0, missingAward: 0
+  });
+  assert.ok(!play(old, "e", 102, true, NOON + 86400000).includes("never-give-up"));
+  assert.equal(auditNeverGiveUp(db).verified, 2);
+  const badge = db.prepare("SELECT * FROM player_achievements WHERE player=? AND achievement='never-give-up'").get(old);
+  assert.equal(badge.seen, 1);
+  assert.equal(badge.unlocked_at, NOON);
+  db.prepare("UPDATE achievement_long_wins SET guesses=100 WHERE player=?").run(old);
+  db.prepare("DELETE FROM player_achievements WHERE player=?").run(current);
+  const anomalies = auditNeverGiveUp(db);
+  assert.equal(anomalies.belowMinimum, 1);
+  assert.equal(anomalies.missingAward, 1);
+  db.close();
+});

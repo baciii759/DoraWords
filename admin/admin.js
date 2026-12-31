@@ -14,7 +14,7 @@ const ranges = [
 ];
 const limit = 8;
 let data, group = null, order = 0, page = 0, period = 7, selectedDay = null;
-let practice = false, practiceOrder = -1;
+let practice = false, practiceOrder = -1, rooms = false, roomOrder = -1;
 let automatic = true, timer, pending, midnightTimer;
 
 function text(id, value) { $(id).textContent = value; }
@@ -54,19 +54,19 @@ function renderTable() {
   const query = $("filter").value.trim().toLowerCase();
   const status = $("status").value;
   const history = data.selectedDate !== data.date;
-  const incomplete = (practice ? data.practiceComplete : data.dailyComplete) === false;
+  const incomplete = rooms ? !data.roomStats?.summary : (practice ? data.practiceComplete : data.dailyComplete) === false;
   const label = history ? data.selectedDate : "今日";
   text("detailTitle", history ? label + " 参与明细" : "今日参与明细");
   text("identityHead", history ? "昵称" : "账号 / 昵称");
-  $("participants").setAttribute("aria-label", label + (practice ? "随机题玩家" : "每日题玩家"));
+  $("participants").setAttribute("aria-label", label + (rooms ? "房间玩家" : practice ? "随机题玩家" : "每日题玩家"));
   $("filter").placeholder = history ? "搜索昵称" : "搜索账号或昵称";
   $("filter").setAttribute("aria-label", $("filter").placeholder);
-  const participants = practice ? data.practiceParticipants : data.participants;
+  const participants = rooms ? (data.roomStats?.participants ?? []) : practice ? data.practiceParticipants : data.participants;
   const rows = participants.filter(r =>
-    (practice || status === "all" || (status === "done") === (r.rank != null)) &&
+    (practice || rooms || status === "all" || (status === "done") === (r.rank != null)) &&
     (r.name.toLowerCase().includes(query) || r.staffname?.toLowerCase().includes(query)) &&
-    (practice || !group || inRange(r.guesses,group)));
-  const direction = practice ? practiceOrder : order;
+    (practice || rooms || !group || inRange(r.guesses,group)));
+  const direction = rooms ? roomOrder : practice ? practiceOrder : order;
   if (direction) rows.sort((a,b) => (a.guesses-b.guesses)*direction);
   $("sort").parentElement.setAttribute("aria-sort",direction===0 ? "none" : direction===1 ? "ascending" : "descending");
   text("sortArrow",direction===0 ? "↕" : direction===1 ? "↑" : "↓");
@@ -75,7 +75,7 @@ function renderTable() {
   text("historyNote", incomplete
     ? practice ? "仅保留部分随机题明细。" : "仅保留通关明细，未通关记录已清除。"
     : "历史明细仅显示昵称，登录账号已清除。");
-  $("removeRange").parentElement.hidden = practice || !group;
+  $("removeRange").parentElement.hidden = practice || rooms || !group;
   if (group) text("removeRange", group.label + "  ×");
   const pages = Math.max(1, Math.ceil(rows.length/limit));
   page = Math.min(page, pages-1);
@@ -91,6 +91,10 @@ function renderTable() {
     );
     player.append(avatar(row.name), identity);
     tr.insertCell().append(player);
+    if (rooms) {
+      for (const value of [row.created, row.guesses, row.wins, row.starts]) tr.insertCell().textContent=number(value);
+      return tr;
+    }
     if (practice) {
       tr.insertCell().textContent = number(row.guesses);
       tr.insertCell().textContent = number(row.wins);
@@ -105,23 +109,30 @@ function renderTable() {
   $("empty").hidden = rows.length > 0;
   text("empty", participants.length ? "没有符合条件的玩家" :
     incomplete ? "该日期未保留可用的个人明细" :
-    practice ? "当日没有随机题记录" : "当日无人参与挑战");
+    rooms ? "当日还没有房间活动" : practice ? "当日没有随机题记录" : "当日无人参与挑战");
   $("pages").hidden = pages < 2;
   text("pageInfo","第 " + (page + 1) + " / " + pages + " 页");
   $("prev").disabled = page === 0;
   $("next").disabled = page === pages-1;
 }
 
-function switchDetails(showPractice) {
+function switchDetails(showPractice,showRooms=false) {
+  rooms = showRooms;
   practice = showPractice;
   page = 0;
-  $("dailyMode").setAttribute("aria-pressed",String(!practice));
+  $("dailyMode").setAttribute("aria-pressed",String(!practice && !rooms));
+  $("roomsMode").setAttribute("aria-pressed",String(rooms));
   $("practiceMode").setAttribute("aria-pressed",String(practice));
   $("participants").classList.toggle("randomTable",practice);
-  for (const id of ["stateHead","rankHead","status"]) $(id).hidden = practice;
+  $("status").hidden = practice || rooms;
+  for (const id of ["stateHead","rankHead"]) $(id).hidden=practice;
+  text("stateHead",rooms?"开房":"状态");
+  text("rankHead",rooms?"发起开局":"名次");
+  $("roomsNote").hidden=!rooms;
+  $("participants").classList.toggle("roomTable",rooms);
   $("practiceNote").hidden = !practice;
   text("sortName",practice ? "评分" : "猜测");
-  text("outcomeHead",practice ? "命中次数" : "通关时间");
+  text("outcomeHead",rooms?"获胜":practice ? "命中次数" : "通关时间");
   renderTable();
 }
 
@@ -167,26 +178,64 @@ function renderDistribution() {
   text("max", number(incomplete ? null : values.at(-1)," 次"));
 }
 
+function duration(ms) {
+  if (ms==null) return "—";
+  if (ms<1000) return "<1 秒";
+  const total=Math.round(ms/1000);
+  return total<60 ? total+" 秒" : Math.floor(total/60)+" 分 "+total%60+" 秒";
+}
+function renderRooms(label) {
+  const report=data.roomStats;
+  $("roomReport").hidden=!report;
+  $("roomsMode").hidden=!report;
+  if(!report) return;
+  const s=report.summary;
+  text("roomDate",label);
+  $("roomLive").hidden=!report.live;
+  text("roomWaiting","等候中 "+number(report.live?.waiting));
+  text("roomRacing","对战中 "+number(report.live?.racing));
+  for (const [id,key] of Object.entries({Created:"created",Creators:"creators",Rounds:"rounds",Finished:"finished",Players:"players",Guesses:"guesses"})) {
+    text("room"+id,number(s?.[key]));
+  }
+  text("roomVisibility",s?"公开 "+number(s.public)+" · 私密 "+number(s.private):"");
+  text("roomEntries",s?"进房 "+number(s.entered," 人"):"");
+  text("roomRematches",s?"含重赛 "+number(s.rematches," 局"):"");
+  text("roomDuration",s?"平均用时 "+duration(s.averageDurationMs):"");
+  text("roomSeats",s?"每局 "+number(s.averagePlayers," 人"):"");
+  text("roomPerPlayer",s?"人均 "+number(s.players?s.guesses/s.players:null," 次"):"");
+  text("roomModes",s?"各自猜词 "+number(s.solo," 间")+"　共享概率表 "+number(s.shared," 间"):"所选日期尚未开始统计房间数据");
+  const start=new Date(report.since);
+  const from=new Date(start.getTime()+28800000).toISOString().slice(0,10);
+  text("roomStart",from===selectedDay || !s ? "自 "+from+" "+clock.format(start)+" 开始统计" : "按有效账号去重");
+}
+function roomTrend() { return $("trendMode").value==="rooms" && !!data.roomStats; }
+
 function markDay(d) {
   for (const item of $("chart").children) item.setAttribute("aria-pressed", String(item.dataset.day === d.date));
   $("dayInfo").replaceChildren(
     element("strong", d.date),
-    element("span","参与 " + number(d.players, " 人")),
-    element("span","通关 " + number(d.finished, " 人")),
+    element("span",roomTrend()?"开房 "+number(d.players," 间"):"参与 " + number(d.players, " 人")),
+    element("span",roomTrend()?"开局 "+number(d.finished," 局"):"通关 " + number(d.finished, " 人")),
     element("span","猜测 " + number(d.guesses, " 次"))
   );
 }
 
 function renderTrend() {
-  const days = data.days.slice(-period);
+  const isRoom=roomTrend();
+  text("legendA",isRoom?"创建房间":"参与人数");
+  text("legendB",isRoom?"开局次数":"通关人数");
+  $("chart").setAttribute("aria-label",isRoom?"房间创建及开局趋势":"每日参与及通关趋势");
+  const days = isRoom ? data.roomStats.days.slice(-period).map(({date,metrics})=>({
+    date,players:metrics?.created,finished:metrics?.rounds,guesses:metrics?.guesses
+  })) : data.days.slice(-period);
   const max = Math.max(1,...days.map(d => Math.max(d.players||0,d.finished||0)));
   const known = days.filter(d=>d.players != null).length;
-  text("chartNote", known===period ? "今天截至当前" : "仅 " + known + " 天有完整统计");
+  text("chartNote", known===period ? "今天截至当前" : "有 " + known + " 天的统计");
   const bars = days.map((day,i) => {
     const button = element("button", null, "bar");
     button.type = "button";
     button.dataset.day = day.date;
-    button.setAttribute("aria-label",day.date + "，参与 " + number(day.players) + "，通关 " + number(day.finished));
+    button.setAttribute("aria-label",day.date + (isRoom?"，开房 ":"，参与 ") + number(day.players) + (isRoom?"，开局 ":"，通关 ") + number(day.finished));
     if (day.players || day.finished) {
       for (const value of [day.players,day.finished]) {
         const bar = element("i");
@@ -240,6 +289,7 @@ function render(snapshot) {
     JSON.stringify(data.days) === JSON.stringify(snapshot.days) &&
     JSON.stringify(data.participants) === JSON.stringify(snapshot.participants) &&
     JSON.stringify(data.practiceParticipants) === JSON.stringify(snapshot.practiceParticipants) &&
+    JSON.stringify(data.roomStats)===JSON.stringify(snapshot.roomStats) &&
     data.profileCount === snapshot.profileCount;
   data = snapshot;
   selectedDay = data.selectedDate;
@@ -280,6 +330,7 @@ function render(snapshot) {
   const sinceDay = new Date(started.getTime()+28800000).toISOString().slice(0,10);
   text("practiceStart", data.accountsOnly ? "仅统计有效账号的评分请求" : sinceDay===selectedDay ? "当日 " + clock.format(started) + " 起统计" : "自 " + sinceDay + " 起统计");
   text("profiles",number(data.profileCount));
+  renderRooms(label);
   renderTable();
   renderDistribution();
   renderTrend();
@@ -349,6 +400,15 @@ function syncAuto() {
 $("reload").addEventListener("click",load);
 $("dailyMode").addEventListener("click",()=>switchDetails(false));
 $("practiceMode").addEventListener("click",()=>switchDetails(true));
+$("roomsMode").addEventListener("click",()=>switchDetails(false,true));
+$("openRoomDetails").addEventListener("click",()=>{
+  $("filter").value="";
+  switchDetails(false,true);
+  $("detail").scrollIntoView({block:"start"});
+  $("roomsMode").focus({preventScroll:true});
+});
+$("trendMode").addEventListener("change",renderTrend);
+$("trendDetails").addEventListener("click",()=>switchDetails(false,roomTrend()));
 $("auto").addEventListener("click",()=>{
   automatic=!automatic; syncAuto(); reschedule(); if(automatic) load();
 });
@@ -357,7 +417,8 @@ $("removeRange").addEventListener("click",()=>{group=null;page=0;renderDistribut
 $("prev").addEventListener("click",()=>{page--;renderTable();});
 $("next").addEventListener("click",()=>{page++;renderTable();});
 $("sort").addEventListener("click",()=>{
-  if (practice) practiceOrder = -practiceOrder;
+  if (rooms) roomOrder = -roomOrder;
+  else if (practice) practiceOrder = -practiceOrder;
   else order=order===0 ? -1 : order===-1 ? 1 : 0;
   page=0; renderTable();
 });

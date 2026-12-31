@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from "node:crypto";
 import data from "../data.js";
+import { reviewId } from "./room-revision.mjs";
 
 const byWord = new Map(data.lexicon.map((entry, index) => [entry.w, index]));
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -32,7 +33,7 @@ function sameSecret(expected, actual) {
   return left.length > 0 && left.length === right.length && timingSafeEqual(left, right);
 }
 
-export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers = 8 } = {}) {
+export function openRooms(db, { now = Date.now, chooseWord, player, report, review, maxPlayers = 8 } = {}) {
   db.exec(`
     PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS room_secret (
@@ -116,9 +117,10 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
   const clearGuesses = db.prepare("DELETE FROM room_guesses WHERE code=?");
   const expireRooms = db.prepare("DELETE FROM rooms WHERE updated_at<?");
   const getGuess = db.prepare(`
-    SELECT score,exact FROM room_guesses
+    SELECT score,exact,fingerprint,created_at FROM room_guesses
     WHERE code=? AND player=? AND round_no=? AND fingerprint=?
   `);
+  const sharedGuess = db.prepare("SELECT 1 FROM room_guesses WHERE code=? AND round_no=? AND word=? COLLATE NOCASE LIMIT 1");
   const addGuess = db.prepare(`
     INSERT INTO room_guesses(code,player,round_no,fingerprint,word,score,exact,created_at)
     VALUES(?,?,?,?,?,?,?,?)
@@ -150,7 +152,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     ORDER BY r.updated_at DESC,r.created_at DESC LIMIT 60
   `);
   const roundGuesses = db.prepare(`
-    SELECT player,word,score FROM room_guesses
+    SELECT player,word,score,fingerprint,created_at FROM room_guesses
     WHERE code=? AND round_no=? ORDER BY score DESC,created_at ASC
   `);
 
@@ -188,9 +190,21 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     const member = rows.find(row => row.id === current.id);
     const shared = room.mode === "shared";
     const histories = new Map();
+    let revised=false;
     if (shared && room.status !== "waiting") {
       for (const row of rows) histories.set(row.id, []);
-      for (const guess of roundGuesses.all(room.code, room.round_no)) {
+      const guesses=roundGuesses.all(room.code,room.round_no);
+      const display=review?.();
+      if (display) {
+        for (const guess of guesses) {
+          const score=display.get(reviewId(guess));
+          if (score===undefined) continue;
+          guess.score=score;
+          revised=true;
+        }
+        if (revised) guesses.sort((a,b)=>b.score-a.score||a.created_at-b.created_at);
+      }
+      for (const guess of guesses) {
         const history = histories.get(guess.player);
         if (history) history.push({ word: guess.word, score: guess.score });
       }
@@ -200,7 +214,8 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
       status: room.status,
       host: room.host_player === current.id,
       roundNo: room.round_no,
-      version: room.version,
+      // The pre-upgrade client only renders a new snapshot when this changes.
+      version: room.version+(revised ? 1000000000 : 0),
       maxPlayers,
       mode: room.mode === "shared" ? "shared" : "solo",
       visibility: room.visibility === "private" ? "private" : "public",
@@ -257,7 +272,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     };
   }
 
-  function create(key, options = {}) {
+  function create(key, options = {}, login) {
     const current = currentPlayer(key);
     const timestamp = now();
     cleanup(timestamp);
@@ -288,11 +303,12 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
         code, current.id, mode, visibility, passwordSalt, passwordHash, inviteToken, timestamp, timestamp
       );
       insertMember.run(code, current.id, timestamp);
+      report?.(key,current.id,login,{kind:"create",time:timestamp,visibility,mode});
     });
     return { room: viewRoom(getRoom.get(code), current) };
   }
 
-  function join(rawCode, key, credentials = {}) {
+  function join(rawCode, key, credentials = {}, login) {
     const code = normalizeCode(rawCode);
     if (!validCode(code)) return { error: "invalid_code" };
     const current = currentPlayer(key);
@@ -325,6 +341,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     transaction(() => {
       insertMember.run(code, current.id, timestamp);
       touchRoom.run(timestamp, code);
+      report?.(key,current.id,login,{kind:"join",time:timestamp});
     });
     return { room: viewRoom(getRoom.get(code), current) };
   }
@@ -339,7 +356,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     return { room: viewRoom(room, current) };
   }
 
-  function start(rawCode, key) {
+  function start(rawCode, key, login) {
     const code = normalizeCode(rawCode);
     const current = currentPlayer(key);
     const room = getRoom.get(code);
@@ -361,6 +378,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
       clearGuesses.run(code);
       resetPlayers.run(code);
       saveRound.run(word, timestamp, timestamp, code);
+      report?.(key,current.id,login,{kind:"start",time:timestamp,roundNo:fresh.round_no,seats:countPlayers.get(code).count});
     });
     return { room: viewRoom(getRoom.get(code), current) };
   }
@@ -420,7 +438,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     return { targetId, roundNo: room.round_no };
   }
 
-  function commitGuess(rawCode, key, roundNo, word, score, exact, timestamp = now()) {
+  function commitGuess(rawCode, key, roundNo, word, score, exact, timestamp = now(), login) {
     const code = normalizeCode(rawCode);
     const current = currentPlayer(key);
     const room = getRoom.get(code);
@@ -436,7 +454,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     if (existing) {
       return {
         room: viewRoom(room, current),
-        score: existing.score,
+        score: review?.()?.get(reviewId(existing)) ?? existing.score,
         exact: Boolean(existing.exact),
         duplicate: true
       };
@@ -452,6 +470,7 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
         rounded, exact ? 1 : 0, timestamp
       );
       addPlayerGuess.run(code, current.id);
+      report?.(key,current.id,login,{kind:"guess",time:timestamp,exact,startedAt:fresh.started_at});
       if (exact) {
         const member = getMember.get(code, current.id);
         if (room.mode !== "shared") clearGuesses.run(code);
@@ -463,5 +482,16 @@ export function openRooms(db, { now = Date.now, chooseWord, player, maxPlayers =
     return { room: viewRoom(getRoom.get(code), current), score: rounded, exact, duplicate: false };
   }
 
-  return { list, create, join, view, start, rematch, leave, contextForGuess, commitGuess };
+  function previousGuesses(code,playerId,roundNo,words) {
+    const room=getRoom.get(code);
+    if (!room || room.status!=="racing" || room.round_no!==roundNo || !getMember.get(code,playerId)) return;
+    const allowed=words.map(word=>{
+      if(room.mode==="shared")return Boolean(sharedGuess.get(code,roundNo,word));
+      const fp=createHmac("sha256",secret).update(code+"/"+playerId+"/"+roundNo+"/"+word.toLowerCase()).digest("hex");
+      return Boolean(getGuess.get(code,playerId,roundNo,fp));
+    });
+    return {targetId:byWord.get(room.word),allowed};
+  }
+
+  return { list, create, join, view, start, rematch, leave, contextForGuess, commitGuess, previousGuesses };
 }
