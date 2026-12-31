@@ -1,5 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
 
+export const NEVER_GIVE_UP_MIN = 101;
+export const qualifiesNeverGiveUp = guesses =>
+  Number.isSafeInteger(guesses) && guesses >= NEVER_GIVE_UP_MIN;
+
 export const ACHIEVEMENT_SERIES = Object.freeze([
   { id: "beginnings", title: "词海初航", subtitle: "从第一次留下名字开始" },
   { id: "persistence", title: "长期主义", subtitle: "时间会记住每一次认真" },
@@ -43,7 +47,7 @@ export const ACHIEVEMENTS = Object.freeze([
   },
   {
     id: "never-give-up", series: "precision", title: "百折不挠",
-    description: "单局使用超过 100 次猜测后最终命中。", rarity: "advanced", points: 20, icon: "mountain-flag", goal: 1
+    description: `单局使用超过 ${NEVER_GIVE_UP_MIN - 1} 次猜测后最终命中。`, rarity: "advanced", points: 20, icon: "mountain-flag", goal: 1
   },
   {
     id: "three-step", series: "precision", title: "三步之内",
@@ -162,6 +166,10 @@ export function openAchievements(db, clock = Date.now) {
       PRIMARY KEY(player,round_id,fingerprint),
       FOREIGN KEY(player) REFERENCES players(id) ON DELETE CASCADE
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS achievement_long_wins (
+      player INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
+      guesses INTEGER NOT NULL, finished INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS player_achievements (
       player INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
       achievement TEXT NOT NULL,
@@ -180,6 +188,8 @@ export function openAchievements(db, clock = Date.now) {
     profile: db.prepare("SELECT * FROM achievement_profiles WHERE player=?"),
     ensureProfile: db.prepare("INSERT OR IGNORE INTO achievement_profiles(player) VALUES(?)"),
     player: db.prepare("SELECT id FROM players WHERE browser_key=?"),
+    longWin: db.prepare(`INSERT INTO achievement_long_wins(player,guesses,finished)
+      VALUES(?,?,?) ON CONFLICT(player) DO NOTHING`),
     unlock: db.prepare(`INSERT OR IGNORE INTO player_achievements
       (player,achievement,unlocked_at,seen) VALUES(?,?,?,?)`),
     day: db.prepare(`INSERT INTO achievement_days(player,day,participated) VALUES(?,?,1)
@@ -195,6 +205,7 @@ export function openAchievements(db, clock = Date.now) {
       guesses=excluded.guesses,low_start=excluded.low_start`),
     clearRound: db.prepare("DELETE FROM achievement_practice_rounds WHERE player=?"),
     clearRoundGuesses: db.prepare("DELETE FROM achievement_round_guesses WHERE player=?"),
+    seenWord: db.prepare("SELECT 1 FROM achievement_round_guesses WHERE player=? AND round_id=? AND fingerprint=?"),
     addRoundGuess: db.prepare(`INSERT OR IGNORE INTO achievement_round_guesses(player,round_id,fingerprint)
       VALUES(?,?,?)`)
   };
@@ -322,7 +333,11 @@ export function openAchievements(db, clock = Date.now) {
       };
       add(count <= 10, "ten-step");
       add(count <= 3, "three-step");
-      add(count > 100, "never-give-up");
+      if (qualifiesNeverGiveUp(count)) {
+        // Also record the first verifiable win for holders of the legacy badge.
+        queries.longWin.run(player, count, timestamp);
+        add(true, "never-give-up");
+      }
       add(profile.quick_win_streak >= 3, "triple-streak");
       add(count === 1, "one-shot");
       add(lowStart, "low-return");
@@ -479,10 +494,13 @@ export function openAchievements(db, clock = Date.now) {
         (SELECT count(*) FROM finishes WHERE player=p.id) AS daily_wins,
         (SELECT max(finished) FROM finishes WHERE player=p.id) AS last_finish
       FROM players p
+      WHERE NOT EXISTS (SELECT 1 FROM achievement_profiles ap WHERE ap.player=p.id)
     `).all();
     db.exec("BEGIN IMMEDIATE");
     try {
       for (const row of rows) {
+        // Players who only browsed a board still get their profile lazily on first play.
+        if (row.total === 0) continue;
         const inserted = db.prepare(`INSERT OR IGNORE INTO achievement_profiles
           (player,total_guesses,practice_wins,daily_wins) VALUES(?,?,?,?)`)
           .run(row.id, row.total, row.practice_wins, row.daily_wins).changes;
@@ -519,8 +537,8 @@ export function openAchievements(db, clock = Date.now) {
           if (longest >= 3) backfillUnlock("daily-three");
           if (longest >= 7) backfillUnlock("daily-seven");
         }
-        const total = rows.find(item => item.id === row.id).total;
-        const wins = rows.find(item => item.id === row.id).practice_wins;
+        const total = row.total;
+        const wins = row.practice_wins;
         const days = db.prepare("SELECT count(*) AS count FROM achievement_days WHERE player=?")
           .get(row.id).count;
         if (total >= 100) backfillUnlock("novice");
@@ -542,6 +560,11 @@ export function openAchievements(db, clock = Date.now) {
   return {
     practiceOpened,
     practiceScored,
+    hasPracticeGuess(player, roundId, word) {
+      const fingerprint=createHmac("sha256",secret)
+        .update(player + "/" + roundId + "/" + word.toLowerCase()).digest("hex");
+      return Boolean(queries.seenWord.get(player,roundId,fingerprint));
+    },
     dailyScored,
     renamed,
     view: key => view(key, new Date(clock() + 8 * 3600000).toISOString().slice(0, 10)),

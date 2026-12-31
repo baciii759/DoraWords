@@ -73,7 +73,9 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({}), hoo
     END;
   `);
   // A missing version is always legacy, including puzzles that predate this table.
-  const assignFull = db.prepare("INSERT INTO score_versions(kind,scope,version) VALUES(?,?,'full-v2')");
+  const assign = db.prepare("INSERT INTO score_versions(kind,scope,version) VALUES(?,?,?)");
+  const requested = config => ["association-v3","association-v4","association-v5"].includes(config?.version)
+    ? config.version : "full-v2";
   const getDaily = db.prepare(`
     SELECT d.word,v.version FROM daily_puzzles d
     LEFT JOIN score_versions v ON v.kind='daily' AND v.scope=d.day WHERE d.day=?
@@ -139,7 +141,7 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({}), hoo
     const from = config?.dailyFrom;
     if (inserted && typeof from === "string" && /^\d{4}-\d{2}-\d{2}$/.test(from) &&
         Number.isFinite(Date.parse(from)) && new Date(from).toISOString().startsWith(from) && day >= from) {
-      assignFull.run("daily", day);
+      assign.run("daily", day, requested(config));
     }
     return getDaily.get(day);
   }
@@ -179,7 +181,7 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({}), hoo
     const word = choose(choices).w;
     const id = randomUUID();
     putRound.run(key, id, word, JSON.stringify([...recent, word].slice(-24)), timestamp);
-    if (config?.practice === true) assignFull.run("practice", id);
+    if (config?.practice === true) assign.run("practice", id, requested(config));
     const replaced = action === "new" && round && !round.complete && round.round_id !== id
       ? round.round_id : null;
     hooks.practiceOpened?.(key, id, replaced);
@@ -190,6 +192,7 @@ export function openPuzzles(db, pickDaily, upgradeDay, rollout = () => ({}), hoo
     upgradeDay: pickDaily || !upgradeDay ? upgradeDay : db.prepare("SELECT day FROM puzzle_upgrade WHERE id=1").get()?.day,
     daily: day => dailyForScore(day).targetId,
     dailyForScore,
+    existingDaily: date => byWord.get(getDaily.get(date)?.word),
     roomWord,
     roundForScore,
     practice: (key, action, day, timestamp) => write(() => practice(key, action, day, timestamp)),

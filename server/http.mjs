@@ -18,6 +18,7 @@ for (const [name, type] of Object.entries({
   "achievement-icons.js": "text/javascript",
   "achievements.js": "text/javascript",
   "room.js": "text/javascript",
+  "score-history.js": "text/javascript",
   "THIRD_PARTY_NOTICES.md": "text/plain"
 })) {
   assets.set("/" + name, { type, body: readFileSync(new URL("../" + name, import.meta.url)) });
@@ -42,13 +43,33 @@ function limiter() {
   };
 }
 
-export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pickDaily, fullScore, rollout, listener,
+export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pickDaily, fullScore, associationScore, learnedScore, fifthScore, rollout, listener, roomReview,
   gameProxy = process.env.DORAWORDS_GAME_PROXY ?? (process.env.NODE_ENV === "production"
     ? process.env.DORAWORDS_ADMIN_PROXY ?? "" : null)
 } = {}) {
   const accountsOnly = gameProxy !== null;
-  const board = openBoard(dbPath, now(), pickDaily, rollout, accountsOnly, now);
+  const board = openBoard(dbPath, now(), pickDaily, rollout, accountsOnly, now, roomReview);
   const allow = limiter();
+  const reviewLimit = limiter();
+  const inReview = new Set();
+  const livePolicy = () => rollout?.() ?? {};
+  const upgrading = p => p.upgradeActive === true && ["association-v4","association-v5"].includes(p.version);
+  const selectedScore = p => p.version === "association-v5" ? fifthScore : learnedScore;
+  // New assignments are durable. The live switch leaves every previous
+  // assignment intact and applies only when the current game accepts play.
+  function gameScorer(version, legacy) {
+    const policy=livePolicy();
+    if (!legacy && upgrading(policy)) return selectedScore(policy);
+    if (version === "association-v5") return fifthScore;
+    if (version === null) return legacyScore;
+    if (version === "full-v2") return fullScore;
+    if (version === "association-v3") return associationScore;
+    if (version === "association-v4") return learnedScore;
+  }
+  function roomScorer() {
+    const p=livePolicy();
+    return p.rooms && ["association-v4","association-v5"].includes(p.version) ? selectedScore(p) : legacyScore;
+  }
   function playerKey(req, res) {
     const login = gatewayLogin(req);
     return login ? board.staffKey(login) : browserKey(req, res);
@@ -189,6 +210,11 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
         let body = asset.body;
         if (asset.type === "text/html") {
           const key = playerKey(req, res);
+          const policy=livePolicy();
+          if (upgrading(policy) && typeof selectedScore(policy)==="function") {
+            const revision=policy.version==="association-v5"?"5":"4";
+            body=Buffer.from(body.toString().replace("<html ", '<html data-score-revision="'+revision+'" '));
+          }
           if (gatewayLogin(req)) {
             const scope = createHash("sha256").update("save/" + key).digest("hex").slice(0, 32);
             body = Buffer.from(body.toString().replace("<html ", '<html data-save-id="' + scope + '" '));
@@ -204,7 +230,7 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
     }
 
     const roomAction = /^\/api\/rooms(?:\/([A-Za-z0-9]{6})\/(join|start|guess|rematch|leave))?$/.exec(path);
-    if (!roomAction && !["/api/score", "/api/profile", "/api/practice", "/api/achievements/read"].includes(path)) {
+    if (!roomAction && !["/api/history-scores", "/api/score", "/api/profile", "/api/practice", "/api/achievements/read"].includes(path)) {
       return reply(404, { error: "not_found" });
     }
     if (req.method !== "POST") {
@@ -232,6 +258,45 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
     }
 
     const day = dayAt(now());
+    if (path === "/api/history-scores") {
+      const policy=livePolicy();
+      const reviewScore=selectedScore(policy);
+      if (!upgrading(policy) || typeof reviewScore!=="function") return reply(409,{error:"not_upgrading"});
+      const mode=guess?.mode;
+      const words=guess?.words;
+      const scopeValid = mode==="daily" ? guess.date===day :
+        mode==="practice" ? typeof guess.roundId==="string" && guess.roundId.length>0 :
+        mode==="room" && policy.rooms && typeof guess.code==="string" && /^[A-Z0-9]{6}$/.test(guess.code)
+          && Number.isSafeInteger(guess.roundNo) && guess.roundNo>0;
+      if (!scopeValid || !Array.isArray(words) || !words.length || words.length>16 ||
+          !words.every(isWord) || Object.hasOwn(guess,"targetId") || Object.hasOwn(guess,"target")) {
+        return reply(400,{error:"invalid_history"});
+      }
+      const key=playerKey(req,res);
+      if (inReview.has(key) || inReview.size>=3 || !reviewLimit(key,now())) {
+        res.setHeader("Retry-After","1");
+        return reply(429,{error:"busy"});
+      }
+      inReview.add(key);
+      try {
+        const context=board.previousGuesses(key,day,guess);
+        if (!Number.isInteger(context?.targetId)) return reply(409,{error:"round_changed"});
+        const scores=[];
+        for (const [i,word] of words.entries()) {
+          if(res.destroyed) return;
+          if (!context.allowed[i]) {scores.push(null);continue;}
+          const result=await reviewScore({targetId:context.targetId,word});
+          scores.push(!result.exact && Number.isFinite(result.score) ? result.score : null);
+          // Share the existing serial model queue with live guesses, one word at a time.
+          await new Promise(resolve=>setImmediate(resolve));
+        }
+        const currentPolicy=livePolicy();
+        if((mode==="daily" && dayAt(now())!==day) || !upgrading(currentPolicy) || currentPolicy.version!==policy.version ||
+           board.previousGuesses(key,day,guess)?.targetId!==context.targetId) return reply(409,{error:"round_changed"});
+        return reply(200,{scores});
+      } catch { return reply(503,{error:"scoring_unavailable"}); }
+      finally { inReview.delete(key); }
+    }
     if (path === "/api/achievements/read") {
       try {
         const key = playerKey(req, res);
@@ -288,6 +353,7 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
         return reply(429, { error: "too_fast" });
       }
       if (roomAction) {
+        const login = gatewayLogin(req);
         const code = roomAction[1];
         const action = roomAction[2];
         if (!action) {
@@ -295,29 +361,30 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
             visibility: guess?.visibility,
             mode: guess?.mode,
             password: guess?.password
-          }));
+          }, login));
         }
         if (action === "join") {
           return replyRoom(board.rooms.join(code, key, {
             password: guess?.password,
             invite: guess?.invite
-          }));
+          }, login));
         }
-        if (action === "start") return replyRoom(board.rooms.start(code, key));
+        if (action === "start") return replyRoom(board.rooms.start(code, key, login));
         if (action === "rematch") return replyRoom(board.rooms.rematch(code, key));
         if (action === "leave") return replyRoom(board.rooms.leave(code, key));
         if (!isWord(guess?.word) || !Number.isInteger(guess?.roundNo)) {
           return reply(400, { error: "invalid_guess" });
         }
-        if (typeof legacyScore !== "function") return reply(503, { error: "scoring_unavailable" });
+        const scoreRoom=roomScorer();
+        if (typeof scoreRoom !== "function") return reply(503, { error: "scoring_unavailable" });
         const context = board.rooms.contextForGuess(code, key, guess.roundNo);
         if (context.error) return replyRoom(context);
-        const scored = await legacyScore({ word: guess.word, targetId: context.targetId });
+        const scored = await scoreRoom({ word: guess.word, targetId: context.targetId });
         if (!Number.isFinite(scored?.score) || typeof scored.exact !== "boolean") {
           return reply(503, { error: "scoring_unavailable" });
         }
         const result = board.rooms.commitGuess(
-          code, key, context.roundNo, guess.word, scored.score, scored.exact, now()
+          code, key, context.roundNo, guess.word, scored.score, scored.exact, now(), login
         );
         return result.error ? replyRoom(result) : reply(200, result);
       }
@@ -340,7 +407,7 @@ export function createApp(legacyScore, { dbPath, now = Date.now, accessFile, pic
       if (!puzzle) return expired();
       // Old tabs require the legacy scoring protocol. Never mix engines on a full daily puzzle.
       if (legacy && puzzle.version !== null) return reply(409, { error: "day_changed", date: day });
-      const score = puzzle.version === null ? legacyScore : puzzle.version === "full-v2" ? fullScore : null;
+      const score = gameScorer(puzzle.version,legacy);
       if (typeof score !== "function") return reply(503, { error: "scoring_unavailable" });
       const { score: value, exact, cosine } = await score({ word: guess.word, targetId: puzzle.targetId });
       const result = legacy ? { score: value, exact, cosine } : { score: value, exact };

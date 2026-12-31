@@ -6,6 +6,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { openPuzzles } from "./puzzles.mjs";
 import { openAchievements } from "./achievements.mjs";
+import { openRoomReport } from "./room-report.mjs";
 import { openRooms } from "./rooms.mjs";
 
 const dayMs = 86400000;
@@ -25,7 +26,7 @@ export function browserKey(req, res) {
 }
 
 export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily, rollout,
-  accountsOnly = false, clock = Date.now) {
+  accountsOnly = false, clock = Date.now, roomReview) {
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(dbPath);
   db.exec(`
@@ -104,11 +105,31 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
     return row;
   }
 
+  let roomReport;
   const rooms = openRooms(db, {
+    report(...args) {
+      // Keep reporting inside the committing transaction, but never reject a
+      // player's action solely because an optional aggregate failed.
+      db.exec("SAVEPOINT record_room_metric");
+      try {
+        roomReport.record(...args);
+        db.exec("RELEASE record_room_metric");
+      } catch {
+        db.exec("ROLLBACK TO record_room_metric; RELEASE record_room_metric");
+        console.warn("Room activity not recorded");
+      }
+    },
+    review() {
+      if (!roomReview?.size) return;
+      const config=rollout?.();
+      if (config?.rooms && config?.upgradeActive && config?.version==="association-v5") return roomReview;
+    },
     now: clock,
     player,
     chooseWord: excluded => puzzles.roomWord(dayAt(clock()), excluded)
   });
+
+  roomReport = openRoomReport(db, {startedAt, accountsOnly, staffKey});
 
   function list(day, current) {
     const entries = ranked.all(day).map((row, index) => ({
@@ -155,9 +176,38 @@ export function openBoard(dbPath = ":memory:", startedAt = Date.now(), pickDaily
   }
   return {
     ...metrics,
+    purgeStaff(day) {
+      metrics.purgeStaff(day);
+      roomReport.rollover(day);
+    },
+    snapshot(timestamp = clock(), selectedDate) {
+      const report = metrics.snapshot(timestamp, selectedDate);
+      if (!report) return null;
+      return {...report, roomStats:roomReport.snapshot(report,timestamp)};
+    },
     puzzles,
     rooms,
     staffKey,
+    // Only confirmed attempts may be reviewed. No player, round or result
+    // is ever created by this read-only path.
+    previousGuesses(key,day,{mode,roundId,code,roundNo,words}) {
+      const id=queryPlayer.get(key)?.id;
+      if (!id) return;
+      if (mode==="daily") {
+        if (finished.get(day,id)) return;
+        const keys=[key,...oldKeys.all(day,id).map(row=>row.old_key)];
+        return {targetId:puzzles.existingDaily(day),allowed:words.map(word=>keys.some(k=>{
+          const fp=createHmac("sha256",k).update(day+"/"+word.toLowerCase()).digest("hex");
+          return Boolean(hasGuess.get(day,id,fp));
+        }))};
+      }
+      if (mode==="practice") {
+        const round=puzzles.roundForScore(key,roundId);
+        if (!round) return;
+        return {targetId:round.targetId,allowed:words.map(w=>achievements.hasPracticeGuess(id,roundId,w))};
+      }
+      if (mode==="room") return rooms.previousGuesses(code,id,roundNo,words);
+    },
     playerId: key => player(key).id,
     pendingCount: (day, key) => pending.get(day, key).guesses,
     list: (day, key) => list(day, player(key)),
